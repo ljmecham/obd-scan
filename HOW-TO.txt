@@ -9,15 +9,15 @@ Setup
 4. If it does not connect, open the port list, choose the USB serial port, and press Connect.
 
 Recording a drive
-1. Open the Log tab and check Record this drive.
-2. Drive normally. A 15 or 30 minute recording is fine.
+1. On the Dashboard, press Start recording. Press Stop recording when the drive is done.
+2. Samples per second is 1 unless you change it. That is one row per second, which is enough for a 15 or 30 minute drive.
 3. Leave the key ON when you shut the engine off if you still want temperatures and pressures. Turning the key fully off stops the car from answering. The program keeps trying until the key is back ON.
 4. For a hot no-start, keep recording through the drive, the shutdown, and the failed restart while you crank with the key ON.
-5. Uncheck Record this drive when you are done. The chart opens by itself.
+5. Stop recording before you close the program. The chart opens by itself.
 6. The CSV file is in the logs folder next to this program. Excel can open that same file.
 
 Charts
-Open the Charts tab, press Open log, and check the items you want drawn on top of each other. Each line is scaled to its own low and high, so coolant and throttle can be compared on one graph. Move the mouse across the chart to read the values at that moment.
+The chart opens on one channel, such as coolant temperature versus time, with numbers on both axes. Use the Channel list to switch to throttle, fuel pressure, or any other saved column. Overlay draws several channels on one graph; each line is scaled to its own low and high, and the legend shows those numbers. Move the mouse across the chart to read the value at that moment.
 
 Useful rows for a car that runs rich and will not restart once it is hot
 Engine speed, coolant, intake air, short and long fuel trim, oxygen sensors, throttle, fuel pressure or fuel rail pressure, manifold pressure or airflow, and battery voltage.

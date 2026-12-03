@@ -96,6 +96,11 @@ def self_test() -> None:
     iso = payloads(["48 6B 10 43 01 71 00 00 00 00"], False)
     assert decode_codes(iso[0][1], False) == ["P0171"], iso
     _log_test()
+    _chart_test()
+    from obd.link import sample_period
+    assert sample_period(1) == 1.0
+    assert sample_period("2") == 0.5
+    assert sample_period(0) == 10.0
     print("parser checks passed")
 
 
@@ -128,6 +133,43 @@ def _log_test() -> None:
     assert len(reduced) < len(dense)
     assert max(point[1] for point in reduced) == max(point[1] for point in dense)
     assert min(point[1] for point in reduced) == min(point[1] for point in dense)
+
+
+def _chart_test() -> None:
+    import os
+    import tempfile
+    import tkinter as tk
+
+    from obd.chart import ChartPage
+
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "drive.csv")
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write("time_s,iso,Coolant (F),Throttle (%)\n")
+        for index in range(11):
+            handle.write(f"{index * 30},2026-01-01T00:00:{index:02d},{180 + index},{index * 5}\n")
+    root = tk.Tk()
+    root.geometry("1000x700+0+0")
+    frame = tk.Frame(root)
+    frame.pack(fill="both", expand=True)
+    page = ChartPage(frame, lambda parent, text, command: tk.Button(parent, text=text, command=command))
+    page.load(path)
+    root.update()
+    texts = []
+    for item in page.plot.find_all():
+        if page.plot.type(item) == "text":
+            texts.append(page.plot.itemcget(item, "text"))
+    joined = " ".join(texts)
+    assert "Time" in joined, texts
+    assert "Coolant (F)" in joined, texts
+    assert any(piece.replace(".", "", 1).isdigit() for piece in joined.split()), texts
+    legend = " ".join(child.cget("text") for child in page.legend.winfo_children() if isinstance(child, tk.Label))
+    assert "Coolant (F)" in legend, legend
+    page.channel.set("Throttle (%)")
+    page.draw()
+    texts = [page.plot.itemcget(item, "text") for item in page.plot.find_all() if page.plot.type(item) == "text"]
+    assert "Throttle (%)" in " ".join(texts)
+    root.destroy()
 
 
 def drive(port: str) -> int:

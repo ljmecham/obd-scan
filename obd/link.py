@@ -940,9 +940,10 @@ class Link:
         if "UNABLE" in blob or "ERROR" in blob or "NO DATA" in blob:
             raise ScanError("The computer did not accept the clear request. Leave the key on and try again.")
 
-    def live(self, pids, system, on_batch: Callable[[list[Reading]], None], on_error: Callable[[str], None], on_status: Optional[Callable[[str], None]] = None) -> None:
+    def live(self, pids, system, on_batch: Callable[[list[Reading]], None], on_error: Callable[[str], None], on_status: Optional[Callable[[str], None]] = None, period: Optional[Callable[[], float]] = None) -> None:
         self.stop.clear()
         while not self.stop.is_set():
+            started = time.monotonic()
             current_pids = pids() if callable(pids) else pids
             current_system = system() if callable(system) else system
             try:
@@ -951,7 +952,7 @@ class Link:
                 self._nudge()
                 if on_status and not self.stop.is_set():
                     on_status("The car stopped answering. Leave the key ON. The engine can stay off. Still trying.")
-                time.sleep(0.4)
+                self._pause(0.4)
                 continue
             except (serial.SerialException, OSError) as exc:
                 on_error(str(exc))
@@ -961,7 +962,13 @@ class Link:
             on_batch(batch)
             if on_status and not any(reading.pid != "RV" for reading in batch):
                 on_status("The car is not answering. Turn the key to ON. Live data works with the engine off.")
-            time.sleep(0.05)
+            wait = sample_period(period() if period else 1.0)
+            self._pause(wait - (time.monotonic() - started))
+
+    def _pause(self, seconds: float) -> None:
+        deadline = time.monotonic() + max(0.0, seconds)
+        while not self.stop.is_set() and time.monotonic() < deadline:
+            time.sleep(min(0.05, deadline - time.monotonic()))
 
     def _nudge(self) -> None:
         try:
@@ -971,6 +978,18 @@ class Link:
                     self.ser.write(b"\r")
         except (serial.SerialException, OSError):
             pass
+
+
+def sample_period(hz) -> float:
+    """Seconds between samples. 1 Hz is the default. The bus cannot usefully go past 10 Hz."""
+    try:
+        rate = float(hz)
+    except (TypeError, ValueError):
+        rate = 1.0
+    if rate != rate:  # NaN
+        rate = 1.0
+    rate = min(10.0, max(0.1, rate))
+    return 1.0 / rate
 
 
 def _failed(lines: list[str]) -> bool:

@@ -4,9 +4,9 @@ cd /d "%~dp0"
 
 set "PYTHON="
 if exist "%~dp0python-path.txt" set /p PYTHON=<"%~dp0python-path.txt"
-if not defined PYTHON (
-  for /f "delims=" %%P in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do set "PYTHON=%%P"
-)
+if defined PYTHON if not exist "!PYTHON!" set "PYTHON="
+if not defined PYTHON if exist "C:\Python\Python310\python.exe" set "PYTHON=C:\Python\Python310\python.exe"
+if not defined PYTHON if exist "%LocalAppData%\Programs\Python\Python312\python.exe" set "PYTHON=%LocalAppData%\Programs\Python\Python312\python.exe"
 if not defined PYTHON set "PYTHON=python"
 
 set "PYTHONW=!PYTHON!"

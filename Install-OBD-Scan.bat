@@ -46,8 +46,11 @@ goto install_python
 
 :update_copy
 echo Updating the copy already on this PC...
-git -C "%DEST%" pull --ff-only
-if errorlevel 1 goto pull_failed
+git -C "%DEST%" pull --ff-only origin main >nul 2>&1
+if not errorlevel 1 goto install_python
+if not exist "%DEST%\scan.py" goto pull_failed
+if not exist "%DEST%\Run-OBD-Scan.bat" goto pull_failed
+echo Could not download an update from GitHub. Using the copy already on this PC.
 goto install_python
 
 :dest_in_the_way
@@ -113,7 +116,7 @@ powershell -NoProfile -Command "& { $dest = Join-Path $env:USERPROFILE 'OBD-Scan
 if errorlevel 1 goto shortcut_failed
 
 echo.
-echo All set! You can now use the OBD Scan icon on your Desktop.
+echo All set^! You can now use the OBD Scan icon on your Desktop.
 echo.
 pause
 exit /b 0
@@ -136,17 +139,43 @@ exit /b 1
 
 :FindPython
 set "PYTHON="
-where py >nul 2>&1
-if errorlevel 1 goto try_python_cmd
-py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if errorlevel 1 goto try_python_cmd
-for /f "delims=" %%P in ('py -3 -c "import sys; print(sys.executable)"') do set "PYTHON=%%P"
+call :AcceptPy
+if defined PYTHON exit /b 0
+call :AcceptCommand python
+if defined PYTHON exit /b 0
+call :AcceptFile "C:\Python\Python310\python.exe"
+if defined PYTHON exit /b 0
+call :AcceptFile "%LocalAppData%\Programs\Python\Python312\python.exe"
+if defined PYTHON exit /b 0
+call :AcceptFile "%LocalAppData%\Programs\Python\Python311\python.exe"
 exit /b 0
 
-:try_python_cmd
-where python >nul 2>&1
+:AcceptPy
+where py >nul 2>&1
 if errorlevel 1 exit /b 0
-python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+set "PICK="
+for /f "delims=" %%P in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do set "PICK=%%P"
+if not defined PICK exit /b 0
+echo !PICK! | findstr /i "spyder" >nul
+if not errorlevel 1 exit /b 0
+call :AcceptFile "!PICK!"
+exit /b 0
+
+:AcceptCommand
+where %~1 >nul 2>&1
 if errorlevel 1 exit /b 0
-for /f "delims=" %%P in ('python -c "import sys; print(sys.executable)"') do set "PYTHON=%%P"
+for /f "delims=" %%P in ('where %~1') do call :AcceptFile "%%P" & if defined PYTHON goto accept_command_done
+:accept_command_done
+exit /b 0
+
+:AcceptFile
+set "CANDIDATE=%~1"
+if not exist "%CANDIDATE%" exit /b 0
+echo %CANDIDATE% | findstr /i "spyder WindowsApps" >nul
+if not errorlevel 1 exit /b 0
+"%CANDIDATE%" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+if errorlevel 1 exit /b 0
+"%CANDIDATE%" -m pip --version >nul 2>&1
+if errorlevel 1 exit /b 0
+set "PYTHON=%CANDIDATE%"
 exit /b 0

@@ -190,7 +190,7 @@ class App:
         tabs.pack(fill="x", padx=16)
         self.tab_buttons = {}
         self.pages = {}
-        for name in ("Dashboard", "Codes", "Readiness", "Freeze frame", "Monitors", "Vehicle", "Log", "Charts"):
+        for name in ("Dashboard", "Codes", "Readiness", "Freeze frame", "Monitors", "Vehicle", "Charts"):
             button = tk.Button(
                 tabs, text=name, command=lambda n=name: self.show_tab(n),
                 bg=PANEL, fg=MUTED, activebackground=CARD, activeforeground=TEXT,
@@ -206,7 +206,6 @@ class App:
         self._build_freeze(self.pages["Freeze frame"])
         self._build_monitors(self.pages["Monitors"])
         self._build_vehicle(self.pages["Vehicle"])
-        self._build_log(self.pages["Log"])
         self.charts = ChartPage(self.pages["Charts"], self._button)
         self.show_tab("Dashboard")
         self.refresh_ports()
@@ -218,6 +217,36 @@ class App:
         self._button(tools, "Choose gauges", self.choose_gauges).pack(side="left")
         self.engine_note = tk.Label(tools, text="", bg=BG, fg=WARN, font=("Segoe UI", 10))
         self.engine_note.pack(side="left", padx=12)
+
+        log_bar = tk.Frame(page, bg=BG)
+        log_bar.pack(fill="x", padx=16, pady=(8, 0))
+        self.start_button = tk.Button(
+            log_bar, text="Start recording", command=self._start_record,
+            bg="#1d6b45", fg=TEXT, activebackground="#2e8b5a", activeforeground=TEXT,
+            bd=0, padx=12, pady=6, font=("Segoe UI", 10, "bold"),
+        )
+        self.start_button.pack(side="left")
+        self.stop_button = tk.Button(
+            log_bar, text="Stop recording", command=self._stop_record,
+            bg="#7a3030", fg=TEXT, activebackground="#9a4040", activeforeground=TEXT,
+            bd=0, padx=12, pady=6, font=("Segoe UI", 10, "bold"), state="disabled",
+        )
+        self.stop_button.pack(side="left", padx=8)
+        self._button(log_bar, "Chart the last log", self._chart_last).pack(side="left", padx=(8, 0))
+        self._button(log_bar, "Open logs folder", self._open_logs).pack(side="left", padx=8)
+        tk.Label(log_bar, text="Samples per second", bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(side="left", padx=(16, 6))
+        self.rate_var = tk.StringVar(value="1")
+        rate_box = ttk.Combobox(
+            log_bar, textvariable=self.rate_var, width=6, state="readonly",
+            values=("0.2", "0.5", "1", "2", "5", "10"),
+        )
+        rate_box.pack(side="left")
+        self.log_label = tk.Label(
+            page, text="Not recording. One sample per second is a good default for a drive.",
+            bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left", anchor="w",
+        )
+        self.log_label.pack(fill="x", padx=16, pady=(6, 0))
+
         self.dash_canvas = tk.Canvas(page, bg=BG, highlightthickness=0)
         scroll = tk.Scrollbar(page, command=self.dash_canvas.yview)
         self.dash_canvas.configure(yscrollcommand=scroll.set)
@@ -268,24 +297,6 @@ class App:
     def _build_vehicle(self, page: tk.Frame) -> None:
         self.vehicle_text = self._text(page)
         self.vehicle_text.pack(fill="both", expand=True, padx=16, pady=12)
-
-    def _build_log(self, page: tk.Frame) -> None:
-        tools = tk.Frame(page, bg=BG)
-        tools.pack(fill="x", padx=16, pady=8)
-        self.record_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            tools, text="Record this drive", variable=self.record_var, command=self._toggle_record,
-            bg=BG, fg=TEXT, selectcolor=CARD, activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10),
-        ).pack(side="left")
-        self._button(tools, "Chart the last log", self._chart_last).pack(side="left", padx=8)
-        self._button(tools, "Open logs folder", self._open_logs).pack(side="left")
-        self.log_label = tk.Label(
-            page,
-            text="Record writes a CSV in the logs folder as you drive, including with the engine off while the key is on.\n"
-            "A 30 minute drive is fine. Stop the recording before you close the program, then open it under Charts.",
-            bg=BG, fg=MUTED, font=("Segoe UI", 11), justify="left", anchor="w",
-        )
-        self.log_label.pack(fill="x", padx=16, pady=8)
 
     def _text(self, page: tk.Frame) -> tk.Text:
         widget = tk.Text(page, bg=CARD, fg=TEXT, insertbackground=TEXT, bd=0, font=("Consolas", 11), wrap="word", padx=12, pady=10)
@@ -436,6 +447,7 @@ class App:
                 lambda batch: self.events.put(("live", batch)),
                 lambda msg: self.events.put(("link-lost", msg)),
                 lambda msg: self.events.put(("wait", msg)),
+                period=lambda: self.rate_var.get(),
             )
 
         self.live_thread = threading.Thread(target=run, daemon=True)
@@ -550,28 +562,46 @@ class App:
         chosen = self._selected().get("dashboard") or garage.DEFAULT_DASH
         return [pid for pid in chosen if pid == "RV" or (pid in supported and pid in PIDS)]
 
-    def _toggle_record(self) -> None:
-        if self.record_var.get():
-            if not self.connected:
-                self.record_var.set(False)
-                messagebox.showinfo("Record", "Connect to the car first, then start the recording.")
-                return
-            self._finish_log()
-            self.drive = DriveLog(self._selected()["name"], self.unit_name, self._visible_pids())
-            self.log_label.configure(text=f"Recording\n{self.drive.path}")
+    def _sample_rate_text(self) -> str:
+        try:
+            rate = float(self.rate_var.get())
+        except ValueError:
+            rate = 1.0
+        if rate == 1:
+            return "1 sample per second"
+        return f"{rate:g} samples per second"
+
+    def _start_record(self) -> None:
+        if self.drive is not None:
             return
+        if not self.connected:
+            messagebox.showinfo("Record", "Connect to the car first, then start the recording.")
+            return
+        self._finish_log()
+        self.drive = DriveLog(self._selected()["name"], self.unit_name, self._visible_pids())
+        self.recording = True
+        self._set_record_buttons()
+        self.log_label.configure(text=f"Recording at {self._sample_rate_text()}\n{self.drive.path}")
+
+    def _stop_record(self) -> None:
         path = self._finish_log()
         if path:
             self.log_label.configure(text=f"Saved\n{path}")
             self.show_tab("Charts")
             self.charts.load(path)
 
+    def _set_record_buttons(self) -> None:
+        recording = self.drive is not None
+        self.start_button.configure(state="disabled" if recording else "normal")
+        self.stop_button.configure(state="normal" if recording else "disabled")
+
     def _finish_log(self) -> str:
         if self.drive is None:
             return ""
         path = self.drive.close()
         self.drive = None
-        self.record_var.set(False)
+        self.recording = False
+        self._set_record_buttons()
         return path
 
     def _chart_last(self) -> None:
@@ -782,7 +812,9 @@ class App:
             self.engine_note.configure(text="Engine is running.")
         if self.drive is not None:
             self.drive.add(batch)
-            self.log_label.configure(text=f"Recording  {self.drive.count} samples\n{self.drive.path}")
+            self.log_label.configure(
+                text=f"Recording  {self.drive.count} samples at {self._sample_rate_text()}\n{self.drive.path}"
+            )
 
     def _mark_stale(self) -> None:
         for pid, gauge in self.gauges.items():
