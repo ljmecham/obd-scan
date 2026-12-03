@@ -45,6 +45,8 @@ def _empty() -> dict:
                 "vin": "",
                 "notes": "Gas cap o-ring has cracked before. Check it when an EVAP leak code is stored.",
                 "dashboard": list(DEFAULT_DASH),
+                "protocol": "",
+                "detected_protocol": "",
             }
         ],
     }
@@ -69,6 +71,8 @@ def load() -> dict:
         item.setdefault("vin", "")
         item.setdefault("notes", "")
         item.setdefault("dashboard", list(DEFAULT_DASH))
+        item.setdefault("protocol", "")
+        item.setdefault("detected_protocol", "")
     return data
 
 
@@ -91,6 +95,8 @@ def add_vehicle(data: dict, name: str) -> dict:
         "vin": "",
         "notes": "",
         "dashboard": list(DEFAULT_DASH),
+        "protocol": "",
+        "detected_protocol": "",
     }
     data["vehicles"].append(item)
     data["active"] = item["id"]
