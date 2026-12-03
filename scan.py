@@ -116,6 +116,19 @@ def self_test() -> None:
     assert sample_period(1) == 1.0
     assert sample_period("2") == 0.5
     assert sample_period(0) == 10.0
+    assert sample_period("sweep") == 0.0
+    from obd.derived import derive
+    from obd.link import Reading
+    from obd.speed import recommend
+    boosted = derive({
+        "0B": Reading("0B", "Manifold pressure", "120 kPa", 120, 0, 255),
+        "33": Reading("33", "Barometric pressure", "100 kPa", 100, 70, 110),
+    }, "metric", supported={"0B", "33"})
+    boost = next(item for item in boosted if item.pid == "DBO")
+    assert boost.number == 20, boost
+    assert "std baro" not in boost.label
+    assert recommend(0.2).code == "2"
+    assert recommend(3.0).label == "Every sweep"
     print("parser checks passed")
 
 

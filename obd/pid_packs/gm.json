@@ -1,0 +1,115 @@
+{
+  "id": "gm",
+  "name": "GM Mode 22",
+  "notes": "Starter pack for GM powertrain controllers that answer Mode 22. Transmission temperature uses the common one-byte coolant-style scale. Misfire counters are two-byte totals. A PID is polled only after the module returns a positive 62 response.",
+  "pids": [
+    {
+      "id": "1940",
+      "mode": "22",
+      "pid": "1940",
+      "label": "Transmission fluid temp",
+      "bytes": 1,
+      "formula": "A-40",
+      "unit": "C",
+      "low": -40,
+      "high": 150,
+      "places": 0
+    },
+    {
+      "id": "1201",
+      "mode": "22",
+      "pid": "1201",
+      "label": "Misfire count cylinder 1",
+      "bytes": 2,
+      "formula": "AB",
+      "unit": "count",
+      "low": 0,
+      "high": 65535,
+      "places": 0
+    },
+    {
+      "id": "1202",
+      "mode": "22",
+      "pid": "1202",
+      "label": "Misfire count cylinder 2",
+      "bytes": 2,
+      "formula": "AB",
+      "unit": "count",
+      "low": 0,
+      "high": 65535,
+      "places": 0
+    },
+    {
+      "id": "1203",
+      "mode": "22",
+      "pid": "1203",
+      "label": "Misfire count cylinder 3",
+      "bytes": 2,
+      "formula": "AB",
+      "unit": "count",
+      "low": 0,
+      "high": 65535,
+      "places": 0
+    },
+    {
+      "id": "1204",
+      "mode": "22",
+      "pid": "1204",
+      "label": "Misfire count cylinder 4",
+      "bytes": 2,
+      "formula": "AB",
+      "unit": "count",
+      "low": 0,
+      "high": 65535,
+      "places": 0
+    },
+    {
+      "id": "1205",
+      "mode": "22",
+      "pid": "1205",
+      "label": "Misfire count cylinder 5",
+      "bytes": 2,
+      "formula": "AB",
+      "unit": "count",
+      "low": 0,
+      "high": 65535,
+      "places": 0
+    },
+    {
+      "id": "1206",
+      "mode": "22",
+      "pid": "1206",
+      "label": "Misfire count cylinder 6",
+      "bytes": 2,
+      "formula": "AB",
+      "unit": "count",
+      "low": 0,
+      "high": 65535,
+      "places": 0
+    },
+    {
+      "id": "1207",
+      "mode": "22",
+      "pid": "1207",
+      "label": "Misfire count cylinder 7",
+      "bytes": 2,
+      "formula": "AB",
+      "unit": "count",
+      "low": 0,
+      "high": 65535,
+      "places": 0
+    },
+    {
+      "id": "1208",
+      "mode": "22",
+      "pid": "1208",
+      "label": "Misfire count cylinder 8",
+      "bytes": 2,
+      "formula": "AB",
+      "unit": "count",
+      "low": 0,
+      "high": 65535,
+      "places": 0
+    }
+  ]
+}
