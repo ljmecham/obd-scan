@@ -6,6 +6,7 @@ import json
 import os
 import uuid
 
+from obd.link import channels_for
 from obd.paths import data_dir
 
 def garage_path() -> str:
@@ -45,6 +46,7 @@ def _empty() -> dict:
                 "vin": "",
                 "notes": "Gas cap o-ring has cracked before. Check it when an EVAP leak code is stored.",
                 "dashboard": list(DEFAULT_DASH),
+                "dashboard_custom": False,
                 "protocol": "",
                 "detected_protocol": "",
             }
@@ -81,6 +83,29 @@ def save(data: dict) -> None:
         json.dump(data, handle, indent=2)
 
 
+def layout_is_automatic(vehicle: dict) -> bool:
+    """True when this vehicle should show every PID it supports.
+
+    A saved list counts as a manual choice once the user has edited it.
+    An empty list, or the old 27-gauge default, is not a choice: connecting
+    replaces it with every channel this vehicle actually has.
+    """
+    if vehicle.get("dashboard_custom"):
+        return False
+    if "dashboard_custom" not in vehicle:
+        dash = list(vehicle.get("dashboard") or [])
+        return not dash or dash == list(DEFAULT_DASH)
+    return True
+
+
+def assign_dashboard(vehicle: dict, supported: set) -> list[str]:
+    """Point an automatic layout at every supported channel. Leave a custom one alone."""
+    if layout_is_automatic(vehicle):
+        vehicle["dashboard"] = channels_for(supported, DEFAULT_DASH)
+        vehicle["dashboard_custom"] = False
+    return list(vehicle.get("dashboard") or [])
+
+
 def active(data: dict) -> dict:
     for item in data["vehicles"]:
         if item["id"] == data.get("active"):
@@ -95,6 +120,7 @@ def add_vehicle(data: dict, name: str) -> dict:
         "vin": "",
         "notes": "",
         "dashboard": list(DEFAULT_DASH),
+        "dashboard_custom": False,
         "protocol": "",
         "detected_protocol": "",
     }

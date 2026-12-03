@@ -13,7 +13,17 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from obd import garage, link
 from obd.chart import ChartPage
 from obd.dtcs import explain
-from obd.link import PIDS, PROTOCOL_OPTIONS, Reading, ScanError, protocol_label, protocol_name
+from obd.link import (
+    PIDS,
+    PROTOCOL_OPTIONS,
+    Reading,
+    ScanError,
+    channels_for,
+    is_available,
+    protocol_label,
+    protocol_name,
+    unknown_pids,
+)
 from obd.logbook import DriveLog
 from obd.paths import logs_dir
 
@@ -55,10 +65,11 @@ def _while_engine_off(reading: Reading, rpm: float | None) -> Reading:
     """Chrysler modules often send zeros for sensors until the engine is running."""
     if rpm is None or rpm >= 1 or reading.number is None:
         return reading
+    kind = PIDS.get(reading.pid, {}).get("kind")
     blank = False
-    if reading.pid in ("06", "07", "08", "09") and reading.number <= -99:
+    if kind == "trim" and reading.number <= -99:
         blank = True
-    elif reading.pid in ("05", "0F", "46", "5C") and reading.number <= -39:
+    elif kind == "temp" and reading.number <= -39:
         blank = True
     elif reading.pid == "42" and reading.number < 1:
         blank = True
@@ -70,7 +81,7 @@ def _while_engine_off(reading: Reading, rpm: float | None) -> Reading:
 def _color(reading: Reading) -> str:
     if reading.number is None:
         return ACCENT
-    if reading.pid in ("05", "5C", "0F", "3C"):
+    if PIDS.get(reading.pid, {}).get("kind") == "temp":
         hot = 230 if reading.high > 180 else 110
         cold = 140 if reading.high > 180 else 60
         if reading.number >= hot:
@@ -446,6 +457,8 @@ class App:
         try:
             self.link.open(port)
             facts = self.link.initialize(prefer)
+            garage.assign_dashboard(self._selected(), facts.supported)
+            garage.save(self.data)
             self.events.put(("facts", facts))
             # Codes, readiness, and the freeze frame are useful, but a 2001
             # PCM can reject the newer requests. Live data still starts.
@@ -483,6 +496,7 @@ class App:
                 lambda msg: self.events.put(("link-lost", msg)),
                 lambda msg: self.events.put(("wait", msg)),
                 period=lambda: self.rate_var.get(),
+                on_sample=lambda batch: self.events.put(("sample", batch)),
             )
 
         self.live_thread = threading.Thread(target=run, daemon=True)
@@ -555,9 +569,12 @@ class App:
         window = tk.Toplevel(self.root)
         window.title("Dashboard gauges")
         window.configure(bg=PANEL)
-        window.geometry("420x560")
+        window.geometry("480x640")
         selected = set(self._selected().get("dashboard") or [])
         variables = {}
+        snap = {"on": False}
+        bar = tk.Frame(window, bg=PANEL)
+        bar.pack(side="bottom", fill="x")
         holder = tk.Frame(window, bg=PANEL)
         canvas = tk.Canvas(window, bg=PANEL, highlightthickness=0)
         scroll = tk.Scrollbar(window, command=canvas.yview)
@@ -568,7 +585,7 @@ class App:
         holder.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         supported = self.link.facts.supported
         for pid, spec in PIDS.items():
-            if pid != "RV" and supported and pid not in supported:
+            if supported and not is_available(pid, supported):
                 continue
             var = tk.BooleanVar(value=pid in selected)
             variables[pid] = var
@@ -577,11 +594,28 @@ class App:
                 activebackground=PANEL, activeforeground=TEXT, font=("Segoe UI", 10), anchor="w",
             ).pack(fill="x", padx=12, pady=1)
 
+        def select_all() -> None:
+            for var in variables.values():
+                var.set(True)
+            snap["on"] = True
+
         def save() -> None:
-            order = [pid for pid in (self._selected().get("dashboard") or []) if variables.get(pid) and variables[pid].get()]
-            for pid, var in variables.items():
-                if var.get() and pid not in order:
-                    order.append(pid)
+            all_checked = bool(variables) and all(var.get() for var in variables.values())
+            # Every box checked means "show whatever this vehicle supports",
+            # which is also what Select all supported does. A partial selection
+            # is a manual layout and stays put on the next connection.
+            if all_checked and (snap["on"] or garage.layout_is_automatic(self._selected())):
+                if supported:
+                    order = [pid for pid in channels_for(supported, garage.DEFAULT_DASH) if pid in variables]
+                else:
+                    order = [pid for pid, var in variables.items() if var.get()]
+                self._selected()["dashboard_custom"] = False
+            else:
+                order = [pid for pid in (self._selected().get("dashboard") or []) if variables.get(pid) and variables[pid].get()]
+                for pid, var in variables.items():
+                    if var.get() and pid not in order:
+                        order.append(pid)
+                self._selected()["dashboard_custom"] = True
             self._selected()["dashboard"] = order
             garage.save(self.data)
             self._rebuild_gauges()
@@ -590,12 +624,19 @@ class App:
                 self.connect()
             window.destroy()
 
-        tk.Button(holder, text="Save", command=save, bg="#243044", fg=TEXT, bd=0, padx=12, pady=6).pack(anchor="w", padx=12, pady=12)
+        tk.Button(
+            bar, text="Select all supported", command=select_all, bg="#243044", fg=TEXT,
+            bd=0, padx=12, pady=6, font=("Segoe UI", 10),
+        ).pack(side="left", padx=12, pady=12)
+        tk.Button(
+            bar, text="Save", command=save, bg="#243044", fg=TEXT,
+            bd=0, padx=12, pady=6, font=("Segoe UI", 10),
+        ).pack(side="left", pady=12)
 
     def _visible_pids(self) -> list[str]:
         supported = self.link.facts.supported
         chosen = self._selected().get("dashboard") or garage.DEFAULT_DASH
-        return [pid for pid in chosen if pid == "RV" or (pid in supported and pid in PIDS)]
+        return [pid for pid in chosen if is_available(pid, supported)]
 
     def _sample_rate_text(self) -> str:
         try:
@@ -668,9 +709,15 @@ class App:
                     self.connected = True
                     self.connect_button.configure(state="normal")
                     self._rebuild_gauges()
-                    self.status.configure(text=f"Connected on {payload}. Live data is running.")
+                    extra = getattr(self, "channel_summary", "")
+                    text = f"Connected on {payload}. Live data is running."
+                    if extra:
+                        text = f"{text} {extra}"
+                    self.status.configure(text=text)
                 elif kind == "live":
-                    self._apply_live(payload)
+                    self._apply_live(payload, record=False)
+                elif kind == "sample":
+                    self._apply_live(payload, record=True)
                 elif kind == "wait":
                     self.engine_note.configure(text=payload)
                     self._mark_stale()
@@ -733,10 +780,30 @@ class App:
             f"CVN         {facts.cvn or 'not reported'}",
             f"Module      {facts.module or 'not reported'}",
             "",
-            f"This vehicle reports {len(facts.supported)} standard live-data items.",
             "Gauges only appear for items it actually supports.",
             "Unsupported items (VIN on many pre-2004 trucks, fuel rail pressure, and others) are skipped.",
         ]
+        available = channels_for(facts.supported, garage.DEFAULT_DASH)
+        showing = [pid for pid in (vehicle.get("dashboard") or []) if is_available(pid, facts.supported)]
+        missing = unknown_pids(facts.supported)
+        decoded = len(facts.supported) - len(missing)
+        lines.extend([
+            "",
+            f"Supported Mode 01 PIDs found: {len(facts.supported)}.",
+            f"Decoded: {decoded}. Channels available: {len(available)}, including battery.",
+            f"Showing: {len(showing)} of {len(available)}.",
+        ])
+        if vehicle.get("dashboard_custom"):
+            lines.append("The gauge list was customized. Choose gauges, then Select all supported, to show every channel.")
+        else:
+            lines.append("Every supported channel is on the dashboard and in new recordings.")
+        if missing:
+            lines.extend([
+                "",
+                "The computer also reports these Mode 01 PIDs, which this catalog does not decode:",
+                ", ".join(missing),
+            ])
+        self.channel_summary = f"{len(showing)} of {len(available)} channels."
         if len(facts.attempts) > 1:
             tried = ", ".join(protocol_name(item) for item in facts.attempts)
             lines.extend(["", f"Search tried: {tried}."])
@@ -834,7 +901,7 @@ class App:
         self.gauges.clear()
         supported = self.link.facts.supported
         chosen = self._selected().get("dashboard") or garage.DEFAULT_DASH
-        visible = [pid for pid in chosen if pid == "RV" or (pid in supported and pid in PIDS)]
+        visible = [pid for pid in chosen if is_available(pid, supported)]
         if not visible:
             if self.connected and not supported:
                 note = "This vehicle did not report any standard live-data items."
@@ -858,7 +925,7 @@ class App:
                 spec = PIDS[pid]
                 gauge.show(Reading(pid, spec["label"], "--", None, spec["low"] or 0, spec["high"] or 1))
 
-    def _apply_live(self, batch: list[Reading]) -> None:
+    def _apply_live(self, batch: list[Reading], record: bool = False) -> None:
         rpm = next((reading.number for reading in batch if reading.pid == "0C"), None)
         if rpm is None and "0C" in self.latest and self.latest["0C"].number is not None:
             rpm = self.latest["0C"].number
@@ -876,7 +943,9 @@ class App:
             self.engine_note.configure(text="Engine is off, key is on. Temperatures and pressures keep updating.")
         elif rpm is not None:
             self.engine_note.configure(text="Engine is running.")
-        if self.drive is not None:
+        # A slow pre-CAN sweep updates gauges as each PID arrives. The CSV gets
+        # one row when that sweep finishes, so a long cycle is still one sample.
+        if record and self.drive is not None:
             self.drive.add(batch)
             self.log_label.configure(
                 text=f"Recording  {self.drive.count} samples at {self._sample_rate_text()}\n{self.drive.path}"

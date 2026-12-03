@@ -276,6 +276,11 @@ def _fmt_number(value: float, unit: str) -> str:
 
 
 # --- live PID catalog -------------------------------------------------------
+# SAE J1979 / J1979DA Mode 01. One bus PID can feed several channels
+# (narrowband volts and trim, wideband lambda and current, per-sensor bytes).
+# Channel ids that are not themselves PIDs set "bus" to the PID to request.
+# Formulas are the standard power-of-two scales (2/65536, 8/65536, 100/255,
+# signed 16-bit). Display low/high are gauge ranges, not the legal maximum.
 
 def _trim(data: bytes) -> float:
     return (data[0] - 128) * 100.0 / 128.0
@@ -301,14 +306,79 @@ def _u16b(data: bytes) -> float:
     return float((data[0] << 8) | data[1])
 
 
-def _o2(data: bytes) -> tuple[float, Optional[float]]:
-    volts = data[0] / 200.0
-    trim = None if len(data) < 2 or data[1] == 0xFF else _trim(data[1:2])
-    return volts, trim
+def _o2_volts(data: bytes) -> float:
+    return data[0] / 200.0
 
 
-def _fuel_status(data: bytes) -> str:
-    flags = data[0]
+def _o2_trim(data: bytes):
+    if len(data) < 2 or data[1] == 0xFF:
+        return None
+    return _trim(data[1:2])
+
+
+def _lambda_ab(data: bytes) -> float:
+    return ((data[0] << 8) | data[1]) / 32768.0
+
+
+def _wide_volts(data: bytes) -> float:
+    return ((data[2] << 8) | data[3]) / 8192.0
+
+
+def _wide_current(data: bytes) -> float:
+    return ((data[2] << 8) | data[3]) / 256.0 - 128.0
+
+
+def _byte(index: int, scale: float = 1.0, offset: float = 0.0):
+    def decode(data: bytes, index: int = index, scale: float = scale, offset: float = offset) -> float:
+        return data[index] * scale + offset
+    return decode
+
+
+def _word(index: int, scale: float = 1.0, offset: float = 0.0, signed: bool = False):
+    def decode(data: bytes, index: int = index, scale: float = scale, offset: float = offset, signed: bool = signed) -> float:
+        raw = (data[index] << 8) | data[index + 1]
+        if signed and raw >= 0x8000:
+            raw -= 0x10000
+        return raw * scale + offset
+    return decode
+
+
+def _dword(index: int, scale: float = 1.0):
+    def decode(data: bytes, index: int = index, scale: float = scale) -> float:
+        raw = (data[index] << 24) | (data[index + 1] << 16) | (data[index + 2] << 8) | data[index + 3]
+        return raw * scale
+    return decode
+
+
+def _mask(mask: int, inner):
+    def decode(data: bytes, mask: int = mask, inner=inner):
+        if not data or not (data[0] & mask):
+            return None
+        return inner(data)
+    return decode
+
+
+def _egr_temp(index: int, normal_bit: int, wide_bit: int):
+    def decode(data: bytes, index: int = index, normal_bit: int = normal_bit, wide_bit: int = wide_bit):
+        if data[0] & (1 << wide_bit):
+            return data[index] * 4 - 40
+        if data[0] & (1 << normal_bit):
+            return float(data[index] - 40)
+        return None
+    return decode
+
+
+def _inlet_kpa(index: int, normal_bit: int, wide_bit: int):
+    def decode(data: bytes, index: int = index, normal_bit: int = normal_bit, wide_bit: int = wide_bit):
+        if data[0] & (1 << wide_bit):
+            return data[index] * 8.0
+        if data[0] & (1 << normal_bit):
+            return float(data[index])
+        return None
+    return decode
+
+
+def _fuel_byte(flags: int) -> str:
     names = [
         (0x01, "open loop, cold"),
         (0x02, "closed loop"),
@@ -320,59 +390,492 @@ def _fuel_status(data: bytes) -> str:
     return ", ".join(hits) if hits else f"status 0x{flags:02X}"
 
 
-# pid, label, nbytes, metric unit, decoder, low, high, places
-# decoder returns a float, or a str for text-only PIDs
-def _specs() -> dict[str, dict]:
-    rows = [
-        ("03", "Fuel system", 2, "", lambda d: _fuel_status(d), None, None, 0),
-        ("04", "Engine load", 1, "%", _pct, 0, 100, 0),
-        ("05", "Coolant", 1, "C", _temp, -20, 130, 0),
-        ("06", "Short trim, bank 1", 1, "%", _trim, -30, 30, 1),
-        ("07", "Long trim, bank 1", 1, "%", _trim, -30, 30, 1),
-        ("08", "Short trim, bank 2", 1, "%", _trim, -30, 30, 1),
-        ("09", "Long trim, bank 2", 1, "%", _trim, -30, 30, 1),
-        ("0A", "Fuel pressure", 1, "kPa", lambda d: d[0] * 3.0, 0, 700, 0),
-        ("22", "Fuel rail pressure", 2, "kPa", lambda d: _u16b(d) * 0.079, 0, 1000, 1),
-        ("23", "Fuel rail gauge pressure", 2, "kPa", lambda d: _u16b(d) * 10.0, 0, 20000, 0),
-        ("0B", "Manifold pressure", 1, "kPa", lambda d: float(d[0]), 0, 120, 1),
-        ("0C", "Engine speed", 2, "rpm", _rpm, 0, 6000, 0),
-        ("0D", "Vehicle speed", 1, "km/h", lambda d: float(d[0]), 0, 160, 0),
-        ("0E", "Timing advance", 1, "deg", lambda d: d[0] / 2.0 - 64.0, -20, 60, 1),
-        ("0F", "Intake air", 1, "C", _temp, -40, 80, 0),
-        ("10", "Airflow", 2, "g/s", _maf, 0, 250, 1),
-        ("11", "Throttle", 1, "%", _pct, 0, 100, 0),
-        ("1F", "Run time", 2, "s", _u16b, 0, 3600, 0),
-        ("21", "Distance with light on", 2, "km", _u16b, 0, 1000, 0),
-        ("2C", "Commanded EGR", 1, "%", _pct, 0, 100, 0),
-        ("2D", "EGR error", 1, "%", _trim, -30, 30, 1),
-        ("2E", "EVAP purge", 1, "%", _pct, 0, 100, 0),
-        ("2F", "Fuel level", 1, "%", _pct, 0, 100, 0),
-        ("30", "Warm-ups since clear", 1, "", lambda d: float(d[0]), 0, 255, 0),
-        ("31", "Distance since clear", 2, "km", _u16b, 0, 2000, 0),
-        ("33", "Barometric pressure", 1, "kPa", lambda d: float(d[0]), 70, 110, 1),
-        ("3C", "Catalyst temp, bank 1", 2, "C", lambda d: _u16b(d) / 10.0 - 40.0, 0, 900, 0),
-        ("42", "Module voltage", 2, "V", lambda d: _u16b(d) / 1000.0, 8, 16, 2),
-        ("43", "Absolute load", 2, "%", lambda d: _u16b(d) * 100.0 / 255.0, 0, 100, 0),
-        ("44", "Commanded equivalence", 2, "", lambda d: _u16b(d) / 32768.0, 0.5, 1.5, 3),
-        ("45", "Relative throttle", 1, "%", _pct, 0, 100, 0),
-        ("46", "Outside air", 1, "C", _temp, -30, 50, 0),
-        ("47", "Absolute throttle", 1, "%", _pct, 0, 100, 0),
-        ("49", "Accelerator", 1, "%", _pct, 0, 100, 0),
-        ("4C", "Commanded throttle", 1, "%", _pct, 0, 100, 0),
-        ("4D", "Time with light on", 2, "min", _u16b, 0, 10000, 0),
-        ("4E", "Time since clear", 2, "min", _u16b, 0, 10000, 0),
-        ("5C", "Oil temperature", 1, "C", _temp, -20, 150, 0),
-        ("5E", "Fuel rate", 2, "L/h", lambda d: _u16b(d) * 0.05, 0, 40, 2),
-    ]
-    for pid, bank in (("14", "O2 bank 1 sensor 1"), ("15", "O2 bank 1 sensor 2"),
-                      ("18", "O2 bank 2 sensor 1"), ("19", "O2 bank 2 sensor 2")):
-        rows.append((pid, bank, 2, "V", lambda d, _pid=pid: _o2(d)[0], 0, 1, 3))
-    table = {}
-    for pid, label, nbytes, unit, decoder, low, high, places in rows:
-        table[pid] = {
-            "label": label, "nbytes": nbytes, "unit": unit, "decode": decoder,
+def _fuel_status(data: bytes) -> str:
+    if len(data) > 1 and data[1] not in (0, 0xFF):
+        parts = []
+        for index, byte in enumerate(data[:2]):
+            if byte:
+                parts.append(f"{index + 1}: {_fuel_byte(byte)}")
+        return ", ".join(parts) if parts else "motor off"
+    return _fuel_byte(data[0]) if data else "motor off"
+
+
+def _mil(data: bytes):
+    count = data[0] & 0x7F
+    state = "MIL on" if data[0] & 0x80 else "MIL off"
+    return float(count), f"{state}, {count} stored"
+
+
+def _cycle_monitors(data: bytes):
+    rows = readiness_rows(bytes(data[:4]), "this drive cycle")
+    missing = [row for row in rows if row.supported and not row.complete]
+    return float(len(missing)), f"{len(missing)} not complete"
+
+
+def _named_bits(data: bytes, names: tuple[str, ...]):
+    hits = [name for bit, name in enumerate(names) if data[0] & (1 << bit)]
+    text = ", ".join(hits) if hits else "none"
+    return float(len(hits)), text
+
+
+_AIR = {
+    0x01: "upstream",
+    0x02: "downstream of catalyst",
+    0x04: "atmosphere or off",
+    0x08: "pump on for diagnostics",
+}
+
+_OBD_STANDARD = {
+    1: "OBD-II (CARB)",
+    2: "OBD (EPA)",
+    3: "OBD and OBD-II",
+    4: "OBD-I",
+    5: "Not OBD compliant",
+    6: "EOBD",
+    7: "EOBD and OBD-II",
+    8: "EOBD and OBD",
+    9: "EOBD, OBD and OBD-II",
+    10: "JOBD",
+    11: "JOBD and OBD-II",
+    12: "JOBD and EOBD",
+    13: "JOBD, EOBD, and OBD-II",
+    14: "OBD, EOBD, and KOBD",
+    15: "OBD, OBD-II, EOBD, and KOBD",
+    17: "EMD",
+    18: "EMD+",
+    19: "HD OBD-C",
+    20: "HD OBD",
+    21: "WWH-OBD",
+    23: "HD EOBD-I",
+    24: "HD EOBD-I N",
+    25: "HD EOBD-II",
+    26: "HD EOBD-II N",
+    27: "HD ZEV",
+    28: "OBDBr-1",
+    29: "OBDBr-2",
+    30: "KOBD",
+    31: "IOBD I",
+    32: "IOBD II",
+    33: "HD EOBD-IV",
+    34: "OBD, OBD-II, and HD OBD",
+    35: "OBDBr-3",
+}
+
+_FUEL_TYPE = {
+    0: "Not available",
+    1: "Gasoline",
+    2: "Methanol",
+    3: "Ethanol",
+    4: "Diesel",
+    5: "LPG",
+    6: "CNG",
+    7: "Propane",
+    8: "Electric",
+    9: "Bifuel, gasoline",
+    10: "Bifuel, methanol",
+    11: "Bifuel, ethanol",
+    12: "Bifuel, LPG",
+    13: "Bifuel, CNG",
+    14: "Bifuel, propane",
+    15: "Bifuel, electricity",
+    16: "Bifuel, electric and combustion",
+    17: "Hybrid gasoline",
+    18: "Hybrid ethanol",
+    19: "Hybrid diesel",
+    20: "Hybrid electric",
+    21: "Hybrid, electric and combustion",
+    22: "Hybrid regenerative",
+    23: "Bifuel, diesel",
+}
+
+_EMISSION = {
+    0x0E: "HD Euro IV B1",
+    0x0F: "HD Euro V B2",
+    0x10: "HD Euro EEV C",
+}
+
+# Polled ahead of slow channels so rpm, load, and O2 stay fresh on a slow bus.
+FAST_BUSES = frozenset({
+    "04", "06", "07", "08", "09", "0B", "0C", "0D", "0E", "10", "11",
+    "14", "15", "16", "17", "18", "19", "1A", "1B",
+    "24", "25", "26", "27", "28", "29", "2A", "2B",
+    "34", "35", "36", "37", "38", "39", "3A", "3B",
+    "43", "44", "45", "47", "48", "49", "4A", "4B", "4C",
+    "52", "5A", "61", "62",
+})
+_CORE_BUSES = ("0C", "0D", "11", "04")
+
+
+def _enum_byte(table: dict, prefix: str):
+    def decode(data: bytes, table: dict = table, prefix: str = prefix) -> str:
+        return table.get(data[0], f"{prefix} 0x{data[0]:02X}")
+    return decode
+
+
+def _pto(data: bytes):
+    on = bool(data[0] & 0x01)
+    return (1.0 if on else 0.0), ("PTO on" if on else "PTO off")
+
+
+def _aux_io(data: bytes) -> str:
+    rows = (
+        (0x01, "PTO", "on", "off"),
+        (0x02, "Auto trans", "in gear", "park/neutral"),
+        (0x04, "Manual trans", "in gear", "neutral"),
+        (0x08, "Glow plug", "on", "off"),
+    )
+    parts = []
+    for mask, label, yes, no in rows:
+        if data[0] & mask:
+            parts.append(f"{label} {yes if data[1] & mask else no}")
+    return ", ".join(parts) if parts else "no auxiliary status"
+
+
+def _regen(data: bytes):
+    if not (data[0] & 0x01):
+        return None
+    active = bool(data[1] & 0x01)
+    return (1.0 if active else 0.0), ("regenerating" if active else "not regenerating")
+
+
+def _specs() -> dict:
+    table: dict[str, dict] = {}
+
+    def add(pid, label, nbytes, unit, decode, low, high, places, bus=None, kind=""):
+        item = {
+            "label": label, "nbytes": nbytes, "unit": unit, "decode": decode,
             "low": low, "high": high, "places": places,
         }
+        if bus:
+            item["bus"] = bus
+        if kind:
+            item["kind"] = kind
+        table[pid] = item
+
+    def group(pid, nbytes, rows):
+        """rows: (suffix, label, unit, decode, low, high, places, kind). First owns the bus id."""
+        for index, (suffix, label, unit, decode, low, high, places, kind) in enumerate(rows):
+            if index == 0:
+                add(pid, label, nbytes, unit, decode, low, high, places, kind=kind)
+            else:
+                add(f"{pid}.{suffix}", label, nbytes, unit, decode, low, high, places, bus=pid, kind=kind)
+
+    pct = 100.0 / 255.0
+    trim_scale = 100.0 / 128.0
+    add("01", "MIL and codes", 4, "", _mil, 0, 10, 0)
+    add("03", "Fuel system", 2, "", _fuel_status, None, None, 0)
+    add("04", "Engine load", 1, "%", _pct, 0, 100, 0)
+    add("05", "Coolant", 1, "C", _temp, -20, 130, 0, kind="temp")
+    add("06", "Short trim, bank 1", 1, "%", _trim, -30, 30, 1, kind="trim")
+    add("07", "Long trim, bank 1", 1, "%", _trim, -30, 30, 1, kind="trim")
+    add("08", "Short trim, bank 2", 1, "%", _trim, -30, 30, 1, kind="trim")
+    add("09", "Long trim, bank 2", 1, "%", _trim, -30, 30, 1, kind="trim")
+    add("0A", "Fuel pressure", 1, "kPa", _byte(0, 3), 0, 700, 0)
+    add("0B", "Manifold pressure", 1, "kPa", _byte(0), 0, 120, 1)
+    add("0C", "Engine speed", 2, "rpm", _rpm, 0, 6000, 0)
+    add("0D", "Vehicle speed", 1, "km/h", _byte(0), 0, 160, 0)
+    add("0E", "Timing advance", 1, "deg", _byte(0, 0.5, -64), -20, 60, 1)
+    add("0F", "Intake air", 1, "C", _temp, -40, 80, 0, kind="temp")
+    add("10", "Airflow", 2, "g/s", _maf, 0, 250, 1)
+    add("11", "Throttle", 1, "%", _pct, 0, 100, 0)
+    add("12", "Secondary air", 1, "", _enum_byte(_AIR, "secondary air"), None, None, 0)
+    add("13", "O2 sensors present", 1, "", lambda d: _named_bits(d, (
+        "B1S1", "B1S2", "B1S3", "B1S4", "B2S1", "B2S2", "B2S3", "B2S4")), 0, 8, 0)
+    narrow = (
+        ("14", "O2 bank 1 sensor 1"), ("15", "O2 bank 1 sensor 2"),
+        ("16", "O2 bank 1 sensor 3"), ("17", "O2 bank 1 sensor 4"),
+        ("18", "O2 bank 2 sensor 1"), ("19", "O2 bank 2 sensor 2"),
+        ("1A", "O2 bank 2 sensor 3"), ("1B", "O2 bank 2 sensor 4"),
+    )
+    for pid, label in narrow:
+        add(pid, label, 2, "V", _o2_volts, 0, 1, 3)
+        add(f"{pid}.T", f"{label} trim", 2, "%", _o2_trim, -30, 30, 1, bus=pid, kind="trim")
+    add("1C", "OBD standard", 1, "", _enum_byte(_OBD_STANDARD, "OBD standard"), None, None, 0)
+    add("1D", "O2 sensors present, 4 banks", 1, "", lambda d: _named_bits(d, (
+        "B1S1", "B1S2", "B2S1", "B2S2", "B3S1", "B3S2", "B4S1", "B4S2")), 0, 8, 0)
+    add("1E", "Auxiliary input", 1, "", _pto, 0, 1, 0)
+    add("1F", "Run time", 2, "s", _u16b, 0, 3600, 0)
+    add("21", "Distance with light on", 2, "km", _u16b, 0, 1000, 0)
+    add("22", "Fuel rail pressure", 2, "kPa", _word(0, 0.079), 0, 1000, 1)
+    add("23", "Fuel rail gauge pressure", 2, "kPa", _word(0, 10), 0, 20000, 0)
+    wide = tuple((f"{pid:02X}", f"S{index}") for index, pid in enumerate(range(0x24, 0x2C), start=1))
+    for pid, tag in wide:
+        add(pid, f"Lambda {tag}", 4, "lambda", _lambda_ab, 0.5, 1.5, 3)
+        add(f"{pid}.V", f"Wideband {tag} voltage", 4, "V", _wide_volts, 0, 5, 3, bus=pid)
+    add("2C", "Commanded EGR", 1, "%", _pct, 0, 100, 0)
+    add("2D", "EGR error", 1, "%", _trim, -30, 30, 1, kind="trim")
+    add("2E", "EVAP purge", 1, "%", _pct, 0, 100, 0)
+    add("2F", "Fuel level", 1, "%", _pct, 0, 100, 0)
+    add("30", "Warm-ups since clear", 1, "", _byte(0), 0, 255, 0)
+    add("31", "Distance since clear", 2, "km", _u16b, 0, 2000, 0)
+    add("32", "EVAP vapor pressure", 2, "Pa", _word(0, 0.25, signed=True), -4000, 4000, 2)
+    add("33", "Barometric pressure", 1, "kPa", _byte(0), 70, 110, 1)
+    current = tuple((f"{pid:02X}", f"S{index}") for index, pid in enumerate(range(0x34, 0x3C), start=1))
+    for pid, tag in current:
+        add(pid, f"Lambda {tag} current sensor", 4, "lambda", _lambda_ab, 0.5, 1.5, 3)
+        add(f"{pid}.I", f"O2 {tag} current", 4, "mA", _wide_current, -15, 15, 2, bus=pid)
+    cats = (
+        ("3C", "Catalyst temp, bank 1 sensor 1"),
+        ("3D", "Catalyst temp, bank 2 sensor 1"),
+        ("3E", "Catalyst temp, bank 1 sensor 2"),
+        ("3F", "Catalyst temp, bank 2 sensor 2"),
+    )
+    for pid, label in cats:
+        add(pid, label, 2, "C", _word(0, 0.1, -40), 0, 900, 0, kind="temp")
+    add("41", "Drive-cycle monitors", 4, "", _cycle_monitors, 0, 11, 0)
+    add("42", "Module voltage", 2, "V", _word(0, 0.001), 8, 16, 2)
+    add("43", "Absolute load", 2, "%", _word(0, pct), 0, 400, 0)
+    add("44", "Commanded equivalence", 2, "lambda", _word(0, 1 / 32768), 0.5, 1.5, 3)
+    add("45", "Relative throttle", 1, "%", _pct, 0, 100, 0)
+    add("46", "Outside air", 1, "C", _temp, -30, 50, 0, kind="temp")
+    add("47", "Absolute throttle B", 1, "%", _pct, 0, 100, 0)
+    add("48", "Absolute throttle C", 1, "%", _pct, 0, 100, 0)
+    add("49", "Accelerator D", 1, "%", _pct, 0, 100, 0)
+    add("4A", "Accelerator E", 1, "%", _pct, 0, 100, 0)
+    add("4B", "Accelerator F", 1, "%", _pct, 0, 100, 0)
+    add("4C", "Commanded throttle", 1, "%", _pct, 0, 100, 0)
+    add("4D", "Time with light on", 2, "min", _u16b, 0, 10000, 0)
+    add("4E", "Time since clear", 2, "min", _u16b, 0, 10000, 0)
+    group("4F", 4, (
+        ("", "Max equivalence", "ratio", _byte(0), 0, 255, 0, ""),
+        ("V", "Max O2 voltage", "V", _byte(1), 0, 255, 0, ""),
+        ("I", "Max O2 current", "mA", _byte(2), 0, 255, 0, ""),
+        ("P", "Max manifold pressure", "kPa", _byte(3, 10), 0, 3000, 0, ""),
+    ))
+    add("50", "Max airflow", 4, "g/s", _byte(0, 10), 0, 2550, 0)
+    add("51", "Fuel type", 1, "", _enum_byte(_FUEL_TYPE, "fuel type"), None, None, 0)
+    add("52", "Ethanol", 1, "%", _pct, 0, 100, 0)
+    add("53", "EVAP vapor pressure, absolute", 2, "kPa", _word(0, 1 / 200), 0, 120, 2)
+    add("54", "EVAP vapor pressure, wide", 2, "Pa", _word(0, 1, signed=True), -8000, 8000, 0)
+    trims = (
+        ("55", "Secondary short trim, bank 1", "Secondary short trim, bank 3", 0, 1),
+        ("56", "Secondary long trim, bank 1", "Secondary long trim, bank 3", 0, 1),
+        ("57", "Secondary short trim, bank 2", "Secondary short trim, bank 4", 0, 1),
+        ("58", "Secondary long trim, bank 2", "Secondary long trim, bank 4", 0, 1),
+    )
+    for pid, left, right, _a, _b in trims:
+        add(pid, left, 2, "%", _byte(0, trim_scale, -100), -30, 30, 1, kind="trim")
+        add(f"{pid}.B", right, 2, "%", _byte(1, trim_scale, -100), -30, 30, 1, bus=pid, kind="trim")
+    add("59", "Fuel rail absolute pressure", 2, "kPa", _word(0, 10), 0, 20000, 0)
+    add("5A", "Relative accelerator", 1, "%", _pct, 0, 100, 0)
+    add("5B", "Hybrid battery life", 1, "%", _pct, 0, 100, 0)
+    add("5C", "Oil temperature", 1, "C", _temp, -20, 150, 0, kind="temp")
+    add("5D", "Fuel injection timing", 2, "deg", _word(0, 1 / 128, -210), -40, 40, 1)
+    add("5E", "Fuel rate", 2, "L/h", _word(0, 0.05), 0, 80, 2)
+    add("5F", "Emission requirement", 1, "", _enum_byte(_EMISSION, "emission requirement"), None, None, 0)
+    add("61", "Driver demand torque", 1, "%", _byte(0, 1, -125), -25, 110, 0)
+    add("62", "Actual engine torque", 1, "%", _byte(0, 1, -125), -25, 110, 0)
+    add("63", "Engine reference torque", 2, "Nm", _u16b, 0, 1000, 0)
+    torque_points = ("Idle torque", "Torque point 1", "Torque point 2", "Torque point 3", "Torque point 4")
+    for index, label in enumerate(torque_points):
+        if index == 0:
+            add("64", label, 5, "%", _byte(index, 1, -125), -25, 110, 0)
+        else:
+            add(f"64.{index}", label, 5, "%", _byte(index, 1, -125), -25, 110, 0, bus="64")
+    add("65", "Auxiliary outputs", 2, "", _aux_io, None, None, 0)
+    group("66", 5, (
+        ("A", "Airflow sensor A", "g/s", _mask(0x01, _word(1, 1 / 32)), 0, 250, 1, ""),
+        ("B", "Airflow sensor B", "g/s", _mask(0x02, _word(3, 1 / 32)), 0, 250, 1, ""),
+    ))
+    group("67", 3, (
+        ("1", "Coolant sensor 1", "C", _mask(0x01, _byte(1, 1, -40)), -20, 130, 0, "temp"),
+        ("2", "Coolant sensor 2", "C", _mask(0x02, _byte(2, 1, -40)), -20, 130, 0, "temp"),
+    ))
+    iat = (
+        (0x01, 1, "Intake bank 1 sensor 1"),
+        (0x02, 2, "Intake bank 1 sensor 2"),
+        (0x04, 3, "Intake bank 1 sensor 3"),
+        (0x08, 4, "Intake bank 2 sensor 1"),
+        (0x10, 5, "Intake bank 2 sensor 2"),
+        (0x20, 6, "Intake bank 2 sensor 3"),
+    )
+    group("68", 7, tuple(
+        (str(index), label, "C", _mask(mask, _byte(index, 1, -40)), -40, 80, 0, "temp")
+        for mask, index, label in iat
+    ))
+    group("69", 7, (
+        ("cmdA", "Commanded EGR A", "%", _mask(0x01, _byte(1, pct)), 0, 100, 0, ""),
+        ("actA", "Actual EGR A", "%", _mask(0x02, _byte(2, pct)), 0, 100, 0, ""),
+        ("errA", "EGR A error", "%", _mask(0x04, _byte(3, trim_scale, -100)), -30, 30, 1, "trim"),
+        ("cmdB", "Commanded EGR B", "%", _mask(0x08, _byte(4, pct)), 0, 100, 0, ""),
+        ("actB", "Actual EGR B", "%", _mask(0x10, _byte(5, pct)), 0, 100, 0, ""),
+        ("errB", "EGR B error", "%", _mask(0x20, _byte(6, trim_scale, -100)), -30, 30, 1, "trim"),
+    ))
+    group("6A", 5, (
+        ("cmdA", "Commanded intake flow A", "%", _mask(0x01, _byte(1, pct)), 0, 100, 0, ""),
+        ("posA", "Intake flow position A", "%", _mask(0x02, _byte(2, pct)), 0, 100, 0, ""),
+        ("cmdB", "Commanded intake flow B", "%", _mask(0x04, _byte(3, pct)), 0, 100, 0, ""),
+        ("posB", "Intake flow position B", "%", _mask(0x08, _byte(4, pct)), 0, 100, 0, ""),
+    ))
+    group("6B", 5, (
+        ("A", "EGR temp bank 1 sensor 1", "C", _egr_temp(1, 0, 4), 0, 500, 0, "temp"),
+        ("C", "EGR temp bank 1 sensor 2", "C", _egr_temp(2, 1, 5), 0, 500, 0, "temp"),
+        ("B", "EGR temp bank 2 sensor 1", "C", _egr_temp(3, 2, 6), 0, 500, 0, "temp"),
+        ("D", "EGR temp bank 2 sensor 2", "C", _egr_temp(4, 3, 7), 0, 500, 0, "temp"),
+    ))
+    group("6C", 5, (
+        ("cmdA", "Commanded throttle actuator A", "%", _mask(0x01, _byte(1, pct)), 0, 100, 0, ""),
+        ("posA", "Relative throttle A", "%", _mask(0x02, _byte(2, pct)), 0, 100, 0, ""),
+        ("cmdB", "Commanded throttle actuator B", "%", _mask(0x04, _byte(3, pct)), 0, 100, 0, ""),
+        ("posB", "Relative throttle B", "%", _mask(0x08, _byte(4, pct)), 0, 100, 0, ""),
+    ))
+    group("6D", 11, (
+        ("cmdA", "Commanded fuel rail A", "kPa", _mask(0x01, _word(1, 10)), 0, 20000, 0, ""),
+        ("actA", "Fuel rail pressure A", "kPa", _mask(0x02, _word(3, 10)), 0, 20000, 0, ""),
+        ("tempA", "Fuel rail temp A", "C", _mask(0x04, _byte(5, 1, -40)), -20, 120, 0, "temp"),
+        ("cmdB", "Commanded fuel rail B", "kPa", _mask(0x08, _word(6, 10)), 0, 20000, 0, ""),
+        ("actB", "Fuel rail pressure B", "kPa", _mask(0x10, _word(8, 10)), 0, 20000, 0, ""),
+        ("tempB", "Fuel rail temp B", "C", _mask(0x20, _byte(10, 1, -40)), -20, 120, 0, "temp"),
+    ))
+    group("6E", 9, (
+        ("cmdA", "Commanded injection pressure A", "kPa", _mask(0x01, _word(1, 10)), 0, 20000, 0, ""),
+        ("actA", "Injection pressure A", "kPa", _mask(0x02, _word(3, 10)), 0, 20000, 0, ""),
+        ("cmdB", "Commanded injection pressure B", "kPa", _mask(0x04, _word(5, 10)), 0, 20000, 0, ""),
+        ("actB", "Injection pressure B", "kPa", _mask(0x08, _word(7, 10)), 0, 20000, 0, ""),
+    ))
+    group("6F", 3, (
+        ("A", "Turbo inlet pressure A", "kPa", _inlet_kpa(1, 0, 2), 0, 300, 0, ""),
+        ("B", "Turbo inlet pressure B", "kPa", _inlet_kpa(2, 1, 3), 0, 300, 0, ""),
+    ))
+    group("70", 10, (
+        ("cmdA", "Commanded boost A", "kPa", _mask(0x01, _word(1, 1 / 32)), 0, 300, 1, ""),
+        ("actA", "Boost pressure A", "kPa", _mask(0x02, _word(3, 1 / 32)), 0, 300, 1, ""),
+        ("cmdB", "Commanded boost B", "kPa", _mask(0x08, _word(5, 1 / 32)), 0, 300, 1, ""),
+        ("actB", "Boost pressure B", "kPa", _mask(0x10, _word(7, 1 / 32)), 0, 300, 1, ""),
+    ))
+    group("71", 6, (
+        ("cmdA", "Commanded VGT A", "%", _mask(0x01, _byte(1, pct)), 0, 100, 0, ""),
+        ("posA", "VGT position A", "%", _mask(0x02, _byte(2, pct)), 0, 100, 0, ""),
+        ("cmdB", "Commanded VGT B", "%", _mask(0x08, _byte(3, pct)), 0, 100, 0, ""),
+        ("posB", "VGT position B", "%", _mask(0x10, _byte(4, pct)), 0, 100, 0, ""),
+    ))
+    group("72", 5, (
+        ("cmdA", "Commanded wastegate A", "%", _mask(0x01, _byte(1, pct)), 0, 100, 0, ""),
+        ("posA", "Wastegate position A", "%", _mask(0x02, _byte(2, pct)), 0, 100, 0, ""),
+        ("cmdB", "Commanded wastegate B", "%", _mask(0x04, _byte(3, pct)), 0, 100, 0, ""),
+        ("posB", "Wastegate position B", "%", _mask(0x08, _byte(4, pct)), 0, 100, 0, ""),
+    ))
+    group("73", 5, (
+        ("1", "Exhaust pressure bank 1", "kPa", _mask(0x01, _word(1, 0.01)), 0, 500, 1, ""),
+        ("2", "Exhaust pressure bank 2", "kPa", _mask(0x02, _word(3, 0.01)), 0, 500, 1, ""),
+    ))
+    group("74", 5, (
+        ("A", "Turbo speed A", "rpm", _mask(0x01, _word(1, 10)), 0, 200000, 0, ""),
+        ("B", "Turbo speed B", "rpm", _mask(0x02, _word(3, 10)), 0, 200000, 0, ""),
+    ))
+    def _turbo_temps(bank: str):
+        return (
+            ("in", f"Turbo {bank} compressor inlet", "C", _mask(0x01, _byte(1, 1, -40)), -20, 200, 0, "temp"),
+            ("out", f"Turbo {bank} compressor outlet", "C", _mask(0x02, _byte(2, 1, -40)), -20, 200, 0, "temp"),
+            ("tin", f"Turbo {bank} turbine inlet", "C", _mask(0x04, _word(3, 0.1, -40)), 0, 900, 0, "temp"),
+            ("tout", f"Turbo {bank} turbine outlet", "C", _mask(0x08, _word(5, 0.1, -40)), 0, 900, 0, "temp"),
+        )
+    group("75", 7, _turbo_temps("A"))
+    group("76", 7, _turbo_temps("B"))
+    group("77", 5, (
+        ("11", "Charge air bank 1 sensor 1", "C", _mask(0x01, _byte(1, 1, -40)), -20, 200, 0, "temp"),
+        ("12", "Charge air bank 1 sensor 2", "C", _mask(0x02, _byte(2, 1, -40)), -20, 200, 0, "temp"),
+        ("21", "Charge air bank 2 sensor 1", "C", _mask(0x04, _byte(3, 1, -40)), -20, 200, 0, "temp"),
+        ("22", "Charge air bank 2 sensor 2", "C", _mask(0x08, _byte(4, 1, -40)), -20, 200, 0, "temp"),
+    ))
+
+    def _egt(pid_count_start: int):
+        rows = []
+        for sensor in range(4):
+            rows.append((
+                str(sensor + 1),
+                f"Exhaust temp sensor {pid_count_start + sensor}",
+                "C",
+                _mask(1 << sensor, _word(1 + sensor * 2, 0.1, -40)),
+                0, 900, 0, "temp",
+            ))
+        return tuple(rows)
+
+    group("78", 9, _egt(1))
+    group("79", 9, _egt(1))
+    group("7A", 7, (
+        ("d", "DPF bank 1 delta pressure", "kPa", _mask(0x01, _word(1, 0.01, signed=True)), -30, 30, 2, ""),
+        ("in", "DPF bank 1 inlet pressure", "kPa", _mask(0x02, _word(3, 0.01)), 0, 200, 1, ""),
+        ("out", "DPF bank 1 outlet pressure", "kPa", _mask(0x04, _word(5, 0.01)), 0, 200, 1, ""),
+    ))
+    group("7B", 7, (
+        ("d", "DPF bank 2 delta pressure", "kPa", _mask(0x01, _word(1, 0.01, signed=True)), -30, 30, 2, ""),
+        ("in", "DPF bank 2 inlet pressure", "kPa", _mask(0x02, _word(3, 0.01)), 0, 200, 1, ""),
+        ("out", "DPF bank 2 outlet pressure", "kPa", _mask(0x04, _word(5, 0.01)), 0, 200, 1, ""),
+    ))
+    group("7C", 9, (
+        ("1in", "DPF bank 1 inlet temp", "C", _mask(0x01, _word(1, 0.1, -40)), 0, 900, 0, "temp"),
+        ("1out", "DPF bank 1 outlet temp", "C", _mask(0x02, _word(3, 0.1, -40)), 0, 900, 0, "temp"),
+        ("2in", "DPF bank 2 inlet temp", "C", _mask(0x04, _word(5, 0.1, -40)), 0, 900, 0, "temp"),
+        ("2out", "DPF bank 2 outlet temp", "C", _mask(0x08, _word(7, 0.1, -40)), 0, 900, 0, "temp"),
+    ))
+    group("7F", 13, (
+        ("run", "Total engine run time", "s", _mask(0x01, _dword(1)), 0, 1000000, 0, ""),
+        ("idle", "Total idle run time", "s", _mask(0x02, _dword(5)), 0, 1000000, 0, ""),
+        ("pto", "Run time with PTO", "s", _mask(0x04, _dword(9)), 0, 1000000, 0, ""),
+    ))
+    group("83", 9, (
+        ("11", "NOx bank 1 sensor 1", "ppm", _mask(0x01, _word(1)), 0, 3000, 0, ""),
+        ("12", "NOx bank 1 sensor 2", "ppm", _mask(0x02, _word(3)), 0, 3000, 0, ""),
+        ("21", "NOx bank 2 sensor 1", "ppm", _mask(0x04, _word(5)), 0, 3000, 0, ""),
+        ("22", "NOx bank 2 sensor 2", "ppm", _mask(0x08, _word(7)), 0, 3000, 0, ""),
+    ))
+    add("84", "Manifold surface temp", 1, "C", _temp, -20, 120, 0, kind="temp")
+    group("85", 10, (
+        ("use", "Reagent consumption", "L/h", _mask(0x01, _word(1, 1 / 200)), 0, 5, 3, ""),
+        ("dem", "Reagent demanded", "L/h", _mask(0x02, _word(3, 1 / 200)), 0, 5, 3, ""),
+        ("lvl", "Reagent tank level", "%", _mask(0x04, _byte(5, pct)), 0, 100, 0, ""),
+        ("warn", "NOx warning run time", "s", _mask(0x08, _dword(6)), 0, 1000000, 0, ""),
+    ))
+    group("86", 5, (
+        ("1", "Soot bank 1", "mg/m3", _mask(0x01, _word(1, 0.0125)), 0, 50, 2, ""),
+        ("2", "Soot bank 2", "mg/m3", _mask(0x02, _word(3, 0.0125)), 0, 50, 2, ""),
+    ))
+    group("87", 5, (
+        ("A", "Manifold pressure A", "kPa", _mask(0x01, _word(1, 1 / 32)), 0, 300, 1, ""),
+        ("B", "Manifold pressure B", "kPa", _mask(0x02, _word(3, 1 / 32)), 0, 300, 1, ""),
+    ))
+    group("8B", 7, (
+        ("regen", "DPF regeneration", "", _regen, 0, 1, 0, ""),
+        ("trig", "DPF regen trigger", "%", _mask(0x10, _byte(2, pct)), 0, 100, 0, ""),
+        ("time", "Average DPF regen interval", "min", _mask(0x20, _word(3)), 0, 1000, 0, ""),
+        ("dist", "Average DPF regen distance", "km", _mask(0x40, _word(5)), 0, 1000, 0, ""),
+    ))
+    wide_ext = (
+        (0x01, 1, "O2 concentration B1S1", 0.001526, "%"),
+        (0x02, 3, "O2 concentration B1S2", 0.001526, "%"),
+        (0x04, 5, "O2 concentration B2S1", 0.001526, "%"),
+        (0x08, 7, "O2 concentration B2S2", 0.001526, "%"),
+        (0x10, 9, "Wideband lambda B1S1", 0.000122, "lambda"),
+        (0x20, 11, "Wideband lambda B1S2", 0.000122, "lambda"),
+        (0x40, 13, "Wideband lambda B2S1", 0.000122, "lambda"),
+        (0x80, 15, "Wideband lambda B2S2", 0.000122, "lambda"),
+    )
+    group("8C", 17, tuple(
+        (str(index), label, unit, _mask(mask, _word(index, scale)), 0, 2 if unit == "lambda" else 25, 3, "")
+        for mask, index, label, scale, unit in wide_ext
+    ))
+    add("8D", "Absolute throttle G", 1, "%", _pct, 0, 100, 0)
+    add("8E", "Engine friction torque", 1, "%", _byte(0, 1, -125), -25, 110, 0)
+    group("8F", 7, (
+        ("1", "PM sensor bank 1", "%", _mask(0x02, _word(2, 0.01)), 0, 100, 1, ""),
+        ("2", "PM sensor bank 2", "%", _mask(0x08, _word(5, 0.01)), 0, 100, 1, ""),
+    ))
+    group("98", 9, _egt(1))
+    group("99", 9, _egt(1))
+    # PID 78/79 are sensors 1-4. PID 98/99 are sensors 5-8 of the same banks.
+    for pid, bank, start in (("78", "bank 1", 1), ("79", "bank 2", 1), ("98", "bank 1", 5), ("99", "bank 2", 5)):
+        for offset in range(4):
+            key = pid if offset == 0 else f"{pid}.{offset + 1}"
+            table[key]["label"] = f"Exhaust temp {bank} sensor {start + offset}"
+    add("A2", "Cylinder fuel rate", 2, "mg/stroke", _word(0, 1 / 32), 0, 80, 2)
+    group("A4", 4, (
+        ("", "Transmission gear ratio", "ratio", _mask(0x02, _word(2, 0.001)), 0, 12, 3, ""),
+    ))
+    group("A5", 4, (
+        ("", "DEF dosing", "%", _mask(0x01, _byte(1, 0.5)), 0, 100, 1, ""),
+    ))
+    add("A6", "Odometer", 4, "km", _dword(0, 0.1), 0, 400000, 0)
     table["RV"] = {
         "label": "Battery", "nbytes": 0, "unit": "V", "decode": None,
         "low": 8, "high": 16, "places": 1,
@@ -381,7 +884,100 @@ def _specs() -> dict[str, dict]:
 
 
 PIDS = _specs()
-PID_BYTES = {pid: spec["nbytes"] for pid, spec in PIDS.items() if spec["nbytes"]}
+PID_BYTES = {
+    pid: spec["nbytes"]
+    for pid, spec in PIDS.items()
+    if spec["nbytes"] and spec.get("bus", pid) == pid
+}
+
+
+def bus_of(pid: str) -> str:
+    spec = PIDS.get(pid)
+    if not spec:
+        return pid
+    return spec.get("bus", pid)
+
+
+def is_available(pid: str, supported: set) -> bool:
+    """True when this gauge can be read from the PIDs the vehicle reported."""
+    if pid == "RV":
+        return True
+    spec = PIDS.get(pid)
+    if spec is None or spec.get("decode") is None or not supported:
+        return False
+    return bus_of(pid) in supported
+
+
+def channels_for(supported: set, prefer=()) -> list[str]:
+    """Every catalog channel whose Mode 01 PID the vehicle supports, plus battery.
+
+    ``prefer`` is ordered first (the historic default gauges), with any extra
+    channels of those same PIDs kept beside them. Battery is last.
+    """
+    selected: list[str] = []
+    seen: set[str] = set()
+
+    def add(pid: str) -> None:
+        if pid in seen or not is_available(pid, supported):
+            return
+        seen.add(pid)
+        selected.append(pid)
+
+    for pid in prefer:
+        if pid == "RV":
+            continue
+        add(pid)
+        bus = bus_of(pid)
+        for extra in PIDS:
+            if extra != pid and bus_of(extra) == bus:
+                add(extra)
+    for pid in PIDS:
+        if pid != "RV":
+            add(pid)
+    add("RV")
+    return selected
+
+
+def unknown_pids(supported: set) -> list[str]:
+    """Mode 01 PIDs the ECU reports that this catalog does not decode."""
+    known = {bus_of(pid) for pid in PIDS if pid != "RV"}
+    return sorted(pid for pid in supported if pid not in known)
+
+
+def schedule_buses(buses: list[str], is_can: bool) -> list[str]:
+    """Ask for fast channels first. On a slow bus, refresh them during the sweep."""
+    fast = [pid for pid in buses if pid in FAST_BUSES]
+    slow = [pid for pid in buses if pid not in FAST_BUSES]
+    if is_can or len(buses) <= 8 or not slow:
+        return fast + slow
+    core = [pid for pid in _CORE_BUSES if pid in set(buses)]
+    if not core:
+        return fast + slow
+    schedule = list(fast)
+    for index, pid in enumerate(slow):
+        schedule.append(pid)
+        if (index + 1) % 4 == 0:
+            schedule.extend(core)
+    return schedule
+
+
+def _bus_groups(buses: list[str], batch: bool) -> list[list[str]]:
+    if not batch:
+        return [[pid] for pid in buses]
+    groups: list[list[str]] = []
+    current: list[str] = []
+    size = 0
+    for pid in buses:
+        nbytes = PID_BYTES.get(pid, 1)
+        if current and (len(current) >= 6 or size + nbytes > 20):
+            groups.append(current)
+            current = []
+            size = 0
+        current.append(pid)
+        size += nbytes
+    if current:
+        groups.append(current)
+    return groups
 
 
 def convert(value: float, unit: str, system: str) -> tuple[float, str]:
@@ -394,9 +990,24 @@ def convert(value: float, unit: str, system: str) -> tuple[float, str]:
             return value * 0.621371, "mi"
         if unit == "kPa":
             return value * 0.145038, "psi"
+        if unit == "Pa":
+            return value * 0.00401463077, "inH2O"
         if unit == "L/h":
             return value / 3.78541, "gal/h"
+        if unit == "g/s":
+            return value * 0.132277, "lb/min"
+        if unit == "Nm":
+            return value * 0.737562, "lb-ft"
     return value, unit
+
+
+def _limits(spec: dict, system: str) -> tuple[float, float]:
+    low, high = spec["low"], spec["high"]
+    if low is None or high is None:
+        return 0, 1
+    low, _unit = convert(low, spec["unit"], system)
+    high, _unit = convert(high, spec["unit"], system)
+    return low, high
 
 
 def reading_from(pid: str, data: bytes, system: str) -> Optional[Reading]:
@@ -406,22 +1017,25 @@ def reading_from(pid: str, data: bytes, system: str) -> Optional[Reading]:
     if len(data) < spec["nbytes"]:
         return None
     decoded = spec["decode"](data[: spec["nbytes"]])
+    if decoded is None:
+        return None
     if isinstance(decoded, str):
         return Reading(pid, spec["label"], decoded, None, 0, 1)
+    if isinstance(decoded, tuple):
+        number, text = decoded
+        if number is None:
+            return Reading(pid, spec["label"], text, None, 0, 1)
+        number, _unit = convert(float(number), spec["unit"], system)
+        low, high = _limits(spec, system)
+        return Reading(pid, spec["label"], text, number, low, high)
     number, unit = convert(float(decoded), spec["unit"], system)
-    low, high = spec["low"], spec["high"]
-    if spec["low"] is not None:
-        low, _ = convert(spec["low"], spec["unit"], system)
-        high, _ = convert(spec["high"], spec["unit"], system)
+    low, high = _limits(spec, system)
     places = spec["places"]
     if unit == "s":
         text = _clock(number)
     else:
         text = f"{number:.{places}f} {unit}".strip()
-    if pid in ("14", "15", "18", "19") and len(data) > 1 and data[1] != 0xFF:
-        trim = _trim(data[1:2])
-        text = f"{text}  trim {trim:+.0f}%"
-    return Reading(pid, spec["label"], text, number, low if low is not None else 0, high if high is not None else 1)
+    return Reading(pid, spec["label"], text, number, low, high)
 
 
 def _clock(seconds: float) -> str:
@@ -1067,6 +1681,12 @@ class Link:
         return value
 
     def _discover_unlocked(self) -> set[int]:
+        """Walk Mode 01 bitmaps 00, 20, 40, 60, 80, A0, and C0.
+
+        Bit 0 of a range is the next range (base + 0x20). A vehicle that does
+        not answer, answers NO DATA, or does not set that bit ends the walk.
+        The bitmap PIDs themselves are not sensor channels.
+        """
         found: set[int] = set()
         base = 0x00
         timeout = 3.0 if self.is_can else 5.0
@@ -1237,39 +1857,66 @@ class Link:
             packed.update(parse_pid_stream(data))
         return packed
 
-    def poll(self, pids: list[str], system: str) -> list[Reading]:
-        live = [pid for pid in pids if pid in self.facts.supported and pid in PID_BYTES]
-        # One PID per request on J1850, ISO 9141, and KWP. A multi-PID request
-        # is a CAN habit; pre-CAN modules either ignore it or answer the first
-        # PID only, which used to look like success and drop the rest.
+    def poll(self, pids: list[str], system: str, on_partial: Optional[Callable[[list[Reading]], None]] = None) -> list[Reading]:
+        """Read the requested channels.
+
+        Several gauges can share one Mode 01 PID (oxygen volts and trim, for
+        example); each bus PID is requested once per pass. CAN may batch short
+        PIDs. J1850, ISO 9141, and KWP are asked one PID at a time. On those
+        slower buses a long list polls fast channels first and refreshes rpm,
+        speed, load, and throttle while the slow channels are still being read.
+
+        ``on_partial`` is invoked with each chunk as it arrives so the gauges
+        can move before the sweep finishes. It must not call back into the link.
+        The return value is one reading per channel, in the requested order.
+        """
+        wanted = [pid for pid in pids if is_available(pid, self.facts.supported)]
+        by_bus: dict[str, list[str]] = {}
+        buses: list[str] = []
+        for pid in wanted:
+            if pid == "RV":
+                continue
+            bus = bus_of(pid)
+            if bus not in PID_BYTES:
+                continue
+            by_bus.setdefault(bus, []).append(pid)
+            if bus not in buses:
+                buses.append(bus)
         timeout = 2.5 if self.is_can else 3.0
-        readings: list[Reading] = []
+        latest: dict[str, Reading] = {}
         with self.lock:
-            if self.is_can and self.batch_ok:
-                groups = [live[index:index + 6] for index in range(0, len(live), 6)]
-            else:
-                groups = [[pid] for pid in live]
+            # One PID per request on J1850, ISO 9141, and KWP. A multi-PID request
+            # is a CAN habit; pre-CAN modules either ignore it or answer the first
+            # PID only, which used to look like success and drop the rest.
+            groups = _bus_groups(schedule_buses(buses, self.is_can), self.is_can and self.batch_ok)
             for chunk in groups:
-                if not chunk:
-                    continue
+                if self.stop.is_set() or not chunk:
+                    break
                 packed = self._pid_payload(chunk, timeout)
                 missing = [pid for pid in chunk if pid not in packed]
                 if len(chunk) > 1 and missing:
                     self.batch_ok = False
                     for pid in missing:
                         packed.update(self._pid_payload([pid], timeout))
-                for pid in chunk:
-                    if pid in packed:
-                        made = reading_from(pid, packed[pid], system)
+                fresh: list[Reading] = []
+                for bus in chunk:
+                    payload = packed.get(bus)
+                    if payload is None:
+                        continue
+                    for pid in by_bus.get(bus, ()):
+                        made = reading_from(pid, payload, system)
                         if made:
-                            readings.append(made)
-            if "RV" in pids:
+                            latest[pid] = made
+                            fresh.append(made)
+                if fresh and on_partial:
+                    on_partial(fresh)
+            if "RV" in wanted:
                 value = self._voltage_unlocked()
                 if value is not None:
                     self._last_voltage = value
                     self._voltage_at = time.time()
-                    readings.append(Reading("RV", "Battery", f"{value:.1f} V", value, 8, 16))
-        return readings
+                    latest["RV"] = Reading("RV", "Battery", f"{value:.1f} V", value, 8, 16)
+        return [latest[pid] for pid in wanted if pid in latest]
 
     def clear_codes(self) -> None:
         with self.lock:
@@ -1278,7 +1925,7 @@ class Link:
         if "UNABLE" in blob or "ERROR" in blob or "NO DATA" in blob:
             raise ScanError("The computer did not accept the clear request. Leave the key on and try again.")
 
-    def live(self, pids, system, on_batch: Callable[[list[Reading]], None], on_error: Callable[[str], None], on_status: Optional[Callable[[str], None]] = None, period: Optional[Callable[[], float]] = None) -> None:
+    def live(self, pids, system, on_batch: Callable[[list[Reading]], None], on_error: Callable[[str], None], on_status: Optional[Callable[[str], None]] = None, period: Optional[Callable[[], float]] = None, on_sample: Optional[Callable[[list[Reading]], None]] = None) -> None:
         self.stop.clear()
         misses = 0
         while not self.stop.is_set():
@@ -1286,7 +1933,14 @@ class Link:
             current_pids = pids() if callable(pids) else pids
             current_system = system() if callable(system) else system
             try:
-                batch = self.poll(current_pids, current_system)
+                # Stream chunks to the gauges when a separate sample callback
+                # will record the finished sweep. One callback still receives
+                # the whole sweep, which is what a slow pre-CAN cycle needs.
+                batch = self.poll(
+                    current_pids,
+                    current_system,
+                    on_partial=on_batch if on_sample else None,
+                )
             except ScanError:
                 misses += 1
                 self._after_miss(misses)
@@ -1304,7 +1958,10 @@ class Link:
                 if misses and on_status:
                     on_status("")
                 misses = 0
-                on_batch(batch)
+                if on_sample:
+                    on_sample(batch)
+                else:
+                    on_batch(batch)
             else:
                 misses += 1
                 self._after_miss(misses)
