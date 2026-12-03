@@ -19,10 +19,16 @@ Recording a drive
 4. Leave the key ON when you shut the engine off if you still want temperatures and pressures. If the adapter drops or the key cycles off, the program reopens the port and keeps the same CSV, with a gap instead of a new file.
 5. For a hot no-start, keep recording through the drive, the shutdown, and the failed restart while you crank with the key ON.
 6. Stop recording before you close the program. The chart opens by itself.
-7. Export report writes an HTML file and a Markdown summary in the logs folder, next to the CSV.
+7. Export report writes an HTML file and a Markdown summary in the logs folder, next to the CSV. Recent repair notes are included. Copy summary puts a short plain-text version on the clipboard.
+
+Codes and repairs
+Every code read is saved on this computer in history.json, next to the program. Clear codes writes a pre-clear snapshot first, so the freeze frame is not thrown away. The Codes tab lists that history. Click a code for causes and first checks. A code that has come back is marked, for example "seen 3x". The Journal tab is the repair log for the vehicle selected on the left: date, mileage, a title such as "Replaced PCV valve", and notes. The timeline under it mixes those repairs with code scans, and says which codes stopped or came back after a repair.
 
 Charts
-The chart opens on one channel, such as coolant temperature versus time, with numbers on both axes. Use the Channel list to switch to throttle, fuel pressure, or any other saved column. Overlay draws several channels on one graph; each line is scaled to its own low and high, and the legend shows those numbers. Dual axis puts two channels in their own units, one on each side. Drag across the chart to zoom in time. The wheel zooms, shift plus the wheel pans, and Reset zoom shows the whole drive. The line under the chart is the min, median, and max of what is on screen. Move the mouse across the chart to read the value at that moment. Event markers show up as dashed lines. Analyze log reads the open CSV and describes vacuum-leak, warmup, charging, and oxygen patterns in plain language.
+The chart opens on one channel, such as coolant temperature versus time, with numbers on both axes. Use the Channel list to switch to throttle, fuel pressure, or any other saved column. Overlay draws several channels on one graph; each line is scaled to its own low and high, and the legend shows those numbers. Dual axis puts two channels in their own units, one on each side. Drag across the chart to zoom in time. The wheel zooms, shift plus the wheel pans, and Reset zoom shows the whole drive. The line under the chart is the min, median, and max of what is on screen. Move the mouse across the chart to read the value at that moment. Event markers show up as dashed lines. Analyze log reads the open CSV and describes vacuum-leak, warmup, charging, and oxygen patterns in plain language. Compare logs picks a before CSV and an after CSV and shows the change in fuel trim, warmup, rail pressure, and charging voltage.
+
+Guided tests and sound
+Guided tests, on the Dashboard, walks through a vacuum-leak check, a charging and cranking check, and a thermostat warmup check, then scores the live readings. Save to journal keeps the result with the vehicle. Sound alerts is off until you check it. When it is on, the header says Sound on, and a short beep (or the system bell) sounds for overheating, a charging-voltage problem, a severe fuel-trim reading, or the adapter dropping out while recording. The same condition will not beep again for about 45 seconds.
 
 Port and vehicles
 Scan ports looks for an ELM327 by sending ATI. Auto does that when you press Connect. The Protocol list is still there for a 2001 GM truck (SAE J1850 VPW) or a 2005 Audi (CAN 11-bit 500k). A car with a VIN switches to the garage entry that has that VIN. A car without a VIN, such as a 2001 Sonoma, is matched by the protocol and the PIDs it supports, so connecting does not overwrite the other car.
@@ -36,4 +42,4 @@ Custom PIDs on the left loads Mode 22 packs. GM and VAG starter packs are includ
 Useful rows for a car that runs rich and will not restart once it is hot
 Engine speed, coolant, intake air, short and long fuel trim, oxygen sensors, throttle, fuel pressure or fuel rail pressure, manifold pressure or airflow, and battery voltage.
 
-The program does not clear codes unless you press Clear codes and confirm it. Clearing codes also clears the freeze frame.
+The program does not clear codes unless you press Clear codes and confirm it. A pre-clear snapshot is saved first. Clearing codes also clears the freeze frame on the car. history.json and journal.json stay on this computer and are not part of an update.

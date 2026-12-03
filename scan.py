@@ -129,7 +129,39 @@ def self_test() -> None:
     assert "std baro" not in boost.label
     assert recommend(0.2).code == "2"
     assert recommend(3.0).label == "Every sweep"
+    _diagnostics_test()
     print("parser checks passed")
+
+
+def _diagnostics_test() -> None:
+    from obd.alerts import AlertChime, play_tone
+    from obd.dtcs import detail
+    from obd.guided import score_vacuum
+    from obd.summary import format_summary
+
+    info = detail("P0171")
+    assert info["source"] == "catalog"
+    assert info["causes"] and info["checks"]
+    assert "cylinder 4" in detail("P0304")["explanation"]
+    assert detail("P1999")["source"] == "group"
+    played: list[int] = []
+    chime = AlertChime(cooldown=45, player=lambda: played.append(1))
+    assert chime.notify("coolant", now=0)
+    assert not chime.notify("coolant", now=10)
+    assert chime.notify("coolant", now=45)
+    assert chime.notify("charging", now=10)
+    assert play_tone(None) == "silent"
+    leak = score_vacuum(
+        [{"rpm": 800, "total": 18} for _ in range(6)] + [{"rpm": 2500, "total": 3} for _ in range(5)]
+    )
+    assert leak["verdict"] == "Suspected Vacuum Leak", leak
+    text = format_summary(
+        vehicle_name="Jeep Liberty",
+        vin="1C4PJMAK0CW123456",
+        protocol="ISO 15765-4 CAN",
+        codes={"mil": {"on": True, "count": 1}, "stored": [{"code": "P0456", "description": "very small leak"}], "pending": [], "permanent": []},
+    )
+    assert "Jeep Liberty" in text and "P0456" in text
 
 
 def _log_test() -> None:

@@ -151,6 +151,23 @@ def _monitor_lines(rows: list) -> list[str]:
     return lines
 
 
+def _repair_lines(repairs: list) -> list[str]:
+    if not repairs:
+        return ["No repair notes are saved for this vehicle."]
+    lines = []
+    for item in list(repairs)[:8]:
+        if not isinstance(item, dict):
+            lines.append(f"- {item}")
+            continue
+        mileage = f" ({item.get('mileage')})" if item.get("mileage") else ""
+        when = item.get("date") or item.get("timestamp") or ""
+        lines.append(f"- {when}{mileage} — {item.get('title') or 'Repair'}".strip())
+        notes = (item.get("notes") or "").strip()
+        if notes:
+            lines.append(f"  {notes}")
+    return lines
+
+
 def _freeze_lines(code: Optional[str], readings: list) -> list[str]:
     lines = [f"Freeze frame: {code or 'none stored'}."]
     for reading in readings or []:
@@ -199,6 +216,9 @@ def build_report(context: dict) -> tuple[str, str]:
     md.append("")
     md.append("## Freeze frame")
     md.extend(_freeze_lines(context.get("freeze_code"), context.get("freeze") or []))
+    md.append("")
+    md.append("## Recent repairs")
+    md.extend(_repair_lines(context.get("repairs") or []))
     md.append("")
     md.append("## Readiness")
     md.extend(_ready_lines(context.get("readiness") or []))

@@ -8,12 +8,13 @@ import threading
 import time
 import tkinter as tk
 from collections import deque
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from obd import garage, link
+from obd.alerts import AlertChime, live_alert_keys, play_tone
 from obd.chart import ChartPage
 from obd.derived import DERIVED, alert_level, available_derived, derive
-from obd.dtcs import explain
+from obd.dtcs import detail, explain, format_detail
 from obd.health import analyze
 from obd.link import (
     PIDS,
@@ -26,11 +27,26 @@ from obd.link import (
     protocol_name,
     unknown_pids,
 )
+from obd.guided import GuidedTests
+from obd.history import (
+    attach_freeze,
+    code_counts,
+    filter_entries,
+    format_entries,
+    format_entry,
+    hit_code,
+    load as load_history,
+    make_entry,
+    record_clear,
+    seen_label,
+)
+from obd.journal import add_entry, build_timeline, delete_entry, load as load_journal, recent, update_entry
 from obd.logbook import DriveLog, load_csv
 from obd.packs import ACTIVE, activate, enabled_specs, load_packs
 from obd.paths import logs_dir
 from obd.ports import AUTO_PORT, list_serial_ports, probe_port, scan_adapters
-from obd.report import load_log, report_stem, write_report
+from obd.report import drive_summary, load_log, report_stem, write_report
+from obd.summary import format_summary
 from obd.speed import RATE_CHOICES, rate_code, rate_label
 from obd.theme import ACCENT, ACCENT_DIM, BAD, BG, CARD, FONT, MONO, MUTED, OK, PANEL, RAISED, TEXT, TRACK, WARN
 
@@ -158,7 +174,14 @@ class App:
         self._hz_times: deque[float] = deque(maxlen=8)
         self._mark_tag = "Mark"
         self.packs = load_packs()
+        self.archive_next = "scan"
+        self.last_log_path = ""
+        self._history_rows: dict[str, dict] = {}
+        self._timeline_rows: dict[str, dict] = {}
+        self._editing_repair = ""
+        self._filling_codes = False
         self.root = tk.Tk()
+        self.chime = AlertChime(player=lambda: play_tone(self.root))
         self.root.title("OBD Scan")
         self.root.geometry("1240x720")
         self.root.minsize(1020, 620)
@@ -279,6 +302,8 @@ class App:
         self.protocol_badge.pack(side="left", padx=(4, 6))
         self.hz_label = tk.Label(title_row, text="", bg=PANEL, fg=MUTED, font=(FONT, 9))
         self.hz_label.pack(side="left")
+        self.sound_state = tk.Label(title_row, text="", bg=PANEL, fg=MUTED, font=(FONT, 9, "bold"))
+        self.sound_state.pack(side="right")
 
         bar = tk.Frame(header, bg=PANEL)
         bar.pack(fill="x", padx=12, pady=(2, 8))
@@ -309,7 +334,7 @@ class App:
         tabs.pack(fill="x", padx=16, pady=(0, 2))
         self.tab_buttons = {}
         self.pages = {}
-        for name in ("Dashboard", "Codes", "Readiness", "Freeze frame", "Monitors", "Vehicle", "Charts"):
+        for name in ("Dashboard", "Codes", "Readiness", "Freeze frame", "Monitors", "Vehicle", "Charts", "Journal"):
             button = tk.Button(
                 tabs, text=name, command=lambda n=name: self.show_tab(n),
                 bg=BG, fg=MUTED, activebackground=ACCENT_DIM, activeforeground=TEXT,
@@ -326,8 +351,13 @@ class App:
         self._build_freeze(self.pages["Freeze frame"])
         self._build_monitors(self.pages["Monitors"])
         self._build_vehicle(self.pages["Vehicle"])
-        self.charts = ChartPage(self.pages["Charts"], self._button, on_analyze=self._analyze_loaded, on_export=self._export_loaded)
+        self._build_journal(self.pages["Journal"])
+        self.charts = ChartPage(
+            self.pages["Charts"], self._button,
+            on_analyze=self._analyze_loaded, on_export=self._export_loaded, on_copy=self.copy_summary,
+        )
         self.show_tab("Dashboard")
+        self._show_sound_state()
         self.refresh_ports()
         self.refresh_vehicles()
 
@@ -335,6 +365,14 @@ class App:
         tools = tk.Frame(page, bg=BG)
         tools.pack(fill="x", padx=16, pady=(8, 0))
         self._button(tools, "Choose gauges", self.choose_gauges).pack(side="left")
+        self._button(tools, "Guided tests", self.open_guided, "primary").pack(side="left", padx=(8, 0))
+        self._button(tools, "Copy summary", self.copy_summary).pack(side="left", padx=(8, 0))
+        self.sound_var = tk.BooleanVar(value=bool(self.data.get("sound_alerts")))
+        tk.Checkbutton(
+            tools, text="Sound alerts", variable=self.sound_var, command=self._save_sound,
+            bg=BG, fg=TEXT, selectcolor=CARD, activebackground=BG, activeforeground=TEXT,
+            font=(FONT, 10),
+        ).pack(side="left", padx=(16, 0))
         self.engine_note = tk.Label(tools, text="", bg=BG, fg=WARN, font=("Segoe UI", 10))
         self.engine_note.pack(side="left", padx=12)
 
@@ -387,11 +425,81 @@ class App:
 
     def _build_codes(self, page: tk.Frame) -> None:
         tools = tk.Frame(page, bg=BG)
-        tools.pack(fill="x", padx=16, pady=8)
+        tools.pack(fill="x", padx=16, pady=(8, 4))
         self._button(tools, "Read codes", self.read_codes).pack(side="left")
         self._button(tools, "Clear codes", self.clear_codes, "danger").pack(side="left", padx=8)
-        self.code_text = self._text(page)
-        self.code_text.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+        self._button(tools, "Copy summary", self.copy_summary).pack(side="left")
+        self._button(tools, "Latest scan", self._show_latest_codes).pack(side="left", padx=8)
+        upper = tk.Frame(page, bg=BG)
+        upper.pack(fill="both", expand=True, padx=16)
+        left = tk.Frame(upper, bg=BG)
+        left.pack(side="left", fill="both", expand=True)
+        self.code_tree = self._tree(left, ("code", "where", "seen"), ("Code", "Where", "History"))
+        self.code_tree.pack(fill="both", expand=True)
+        self.code_tree.tag_configure("repeat", foreground=WARN)
+        self.code_tree.bind("<<TreeviewSelect>>", self._code_selected)
+        right = tk.Frame(upper, bg=BG)
+        right.pack(side="left", fill="both", expand=True, padx=(8, 0))
+        self.detail_text = self._text(right)
+        self.detail_text.pack(fill="both", expand=True)
+        hist = tk.Frame(page, bg=BG)
+        hist.pack(fill="x", padx=16, pady=(6, 8))
+        bar = tk.Frame(hist, bg=BG)
+        bar.pack(fill="x", pady=(0, 4))
+        tk.Label(bar, text="CODE HISTORY", bg=BG, fg=MUTED, font=(FONT, 9, "bold")).pack(side="left")
+        self.history_filter = ttk.Combobox(bar, width=22, state="readonly")
+        self.history_filter.pack(side="left", padx=8)
+        self.history_filter.bind("<<ComboboxSelected>>", lambda _e: self._refresh_history())
+        self._button(bar, "Copy entry", self._copy_history).pack(side="left")
+        self._button(bar, "Export", self._export_history).pack(side="left", padx=6)
+        self.history_tree = self._tree(hist, ("when", "event", "vehicle", "codes"), ("When", "Event", "Vehicle", "Codes"))
+        self.history_tree.configure(height=5)
+        self.history_tree.pack(fill="x")
+        self.history_tree.tag_configure("repeat", foreground=WARN)
+        self.history_tree.bind("<<TreeviewSelect>>", self._history_selected)
+
+    def _build_journal(self, page: tk.Frame) -> None:
+        form = tk.Frame(page, bg=BG)
+        form.pack(fill="x", padx=16, pady=(8, 0))
+        tk.Label(form, text="Date", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left")
+        self.repair_date = tk.StringVar(value=time.strftime("%Y-%m-%d"))
+        tk.Entry(
+            form, textvariable=self.repair_date, width=12, bg=CARD, fg=TEXT, insertbackground=TEXT,
+            bd=0, font=(FONT, 10), highlightthickness=1, highlightbackground=TRACK,
+        ).pack(side="left", padx=(4, 10))
+        tk.Label(form, text="Mileage", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left")
+        self.repair_miles = tk.StringVar()
+        tk.Entry(
+            form, textvariable=self.repair_miles, width=10, bg=CARD, fg=TEXT, insertbackground=TEXT,
+            bd=0, font=(FONT, 10), highlightthickness=1, highlightbackground=TRACK,
+        ).pack(side="left", padx=(4, 10))
+        tk.Label(form, text="Title", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left")
+        self.repair_title = tk.StringVar()
+        tk.Entry(
+            form, textvariable=self.repair_title, width=36, bg=CARD, fg=TEXT, insertbackground=TEXT,
+            bd=0, font=(FONT, 10), highlightthickness=1, highlightbackground=TRACK,
+        ).pack(side="left", padx=(4, 0), fill="x", expand=True)
+        tk.Label(
+            page, text="Examples: Replaced PCV valve, Oil change, Replaced HPFP and cam follower.",
+            bg=BG, fg=MUTED, font=(FONT, 9), anchor="w",
+        ).pack(fill="x", padx=16, pady=(4, 0))
+        self.repair_notes = tk.Text(
+            page, height=3, bg=CARD, fg=TEXT, insertbackground=TEXT, bd=0, font=(FONT, 10), wrap="word",
+            highlightthickness=1, highlightbackground=TRACK,
+        )
+        self.repair_notes.pack(fill="x", padx=16, pady=(4, 0))
+        actions = tk.Frame(page, bg=BG)
+        actions.pack(fill="x", padx=16, pady=6)
+        self._button(actions, "Add repair", self._add_repair, "primary").pack(side="left")
+        self._button(actions, "Update", self._update_repair).pack(side="left", padx=6)
+        self._button(actions, "Delete", self._delete_repair, "danger").pack(side="left")
+        tk.Label(page, text="TIMELINE", bg=BG, fg=MUTED, font=(FONT, 9, "bold")).pack(anchor="w", padx=16)
+        self.timeline = self._tree(page, ("when", "kind", "title", "change"), ("When", "Kind", "What happened", "After the repair"))
+        self.timeline.pack(fill="both", expand=True, padx=16, pady=(2, 4))
+        self.timeline.bind("<<TreeviewSelect>>", self._timeline_selected)
+        self.timeline_detail = self._text(page)
+        self.timeline_detail.configure(height=6)
+        self.timeline_detail.pack(fill="x", padx=16, pady=(0, 10))
 
     def _build_readiness(self, page: tk.Frame) -> None:
         tools = tk.Frame(page, bg=BG)
@@ -515,6 +623,9 @@ class App:
             self.displacement.set(str(self._selected().get("displacement_l") or ""))
         if hasattr(self, "rate_var"):
             self.rate_var.set(rate_label(self._selected().get("sample_hz") or "1"))
+        self._refresh_history_filter()
+        self._refresh_history()
+        self._refresh_journal()
 
     def _selected(self) -> dict:
         return garage.active(self.data)
@@ -531,6 +642,9 @@ class App:
         self.displacement.set(str(self._selected().get("displacement_l") or ""))
         if hasattr(self, "rate_var"):
             self.rate_var.set(rate_label(self._selected().get("sample_hz") or "1"))
+        self._refresh_history_filter()
+        self._refresh_history()
+        self._refresh_journal()
         self._rebuild_gauges()
 
     def _load_notes(self) -> None:
@@ -694,7 +808,14 @@ class App:
     def _codes_worker(self) -> None:
         try:
             self.events.put(("codes", self.link.read_codes()))
-            self.events.put(("ready", self.link.read_readiness()))
+            try:
+                self.events.put(("ready", self.link.read_readiness()))
+            except ScanError:
+                pass
+            try:
+                self.events.put(("freeze", self.link.read_freeze(self.unit_name)))
+            except ScanError:
+                pass
         except ScanError as exc:
             self.events.put(("error", str(exc)))
 
@@ -721,16 +842,49 @@ class App:
         name = self._selected()["name"]
         if not messagebox.askyesno(
             "Clear codes",
-            f"Clear stored and pending codes on {name}?\n\nThe freeze frame is erased with them. "
+            f"Clear stored and pending codes on {name}?\n\nA pre-clear snapshot is saved in Code history first. "
+            "The freeze frame is erased with the codes. "
             "A permanent code stays until the car completes that monitor and it passes.",
         ):
             return
+        vehicle = dict(self._selected())
+        latest = dict(self.latest)
+        system = self.unit_name
+        protocol = self.link.facts.protocol or vehicle.get("detected_protocol") or ""
+        previous_freeze = self.freeze_state
 
         def run() -> None:
             try:
-                self.link.clear_codes()
-                self.events.put(("codes", self.link.read_codes()))
-                self.events.put(("status", "Codes cleared. Permanent codes can remain."))
+                codes = self.link.read_codes()
+                try:
+                    freeze_code, freeze = self.link.read_freeze(system)
+                except ScanError:
+                    freeze_code, freeze = previous_freeze
+                before = make_entry(
+                    event="pre-clear", vehicle=vehicle, vin=vehicle.get("vin") or self.link.facts.vin,
+                    protocol=protocol, codes=codes, freeze_code=freeze_code or "", freeze=freeze, latest=latest,
+                )
+
+                def finish():
+                    self.link.clear_codes()
+                    after_codes = self.link.read_codes()
+                    return make_entry(
+                        event="cleared", vehicle=vehicle, vin=before["vin"], protocol=protocol,
+                        codes=after_codes, freeze_code="", freeze=[], latest=latest,
+                    )
+
+                _pre, _done = record_clear(before, finish)
+                after_codes = {
+                    "mil": _done.get("mil") or {"on": False, "count": 0},
+                    "stored": _done.get("stored") or [],
+                    "pending": _done.get("pending") or [],
+                    "permanent": _done.get("permanent") or [],
+                }
+                self.archive_next = "skip"
+                self.events.put(("codes", after_codes))
+                self.events.put(("freeze", ("", [])))
+                self.events.put(("history", None))
+                self.events.put(("status", "Codes cleared. A pre-clear snapshot is in Code history. Permanent codes can remain."))
             except ScanError as exc:
                 self.events.put(("error", str(exc)))
 
@@ -887,6 +1041,7 @@ class App:
         path = self.drive.close()
         self.drive = None
         self.recording = False
+        self.last_log_path = path
         self._set_record_buttons()
         return path
 
@@ -915,6 +1070,10 @@ class App:
                     self._show_ready(payload)
                 elif kind == "freeze":
                     self._show_freeze(*payload)
+                    self._remember_freeze(*payload)
+                elif kind == "history":
+                    self._refresh_history()
+                    self._refresh_journal()
                 elif kind == "connected":
                     self.connected = True
                     self.connect_button.configure(state="normal")
@@ -963,7 +1122,10 @@ class App:
                     self.status.configure(text=payload)
                 elif kind == "link-lost":
                     self.status.configure(text=payload)
+                    recording = self.drive is not None
                     self.connected = False
+                    if recording and self.sound_var.get():
+                        self.chime.notify("dropout")
                 elif kind == "connect-error":
                     self.connected = False
                     self.connect_button.configure(state="normal")
@@ -1052,31 +1214,22 @@ class App:
 
     def _show_codes(self, report) -> None:
         stored = report["stored"]
-        mil = "ON" if report["mil"]["on"] else "OFF"
         if stored:
-            self.alert.configure(text="Check engine  " + "   ".join(hit.code for hit in stored))
+            self.alert.configure(text="Check engine  " + "   ".join(hit_code(hit) for hit in stored), fg=BAD)
         elif report["mil"]["on"]:
-            self.alert.configure(text="Check engine light is on")
+            self.alert.configure(text="Check engine light is on", fg=BAD)
         else:
             self.alert.configure(text="No stored codes", fg=OK)
-            self.alert.configure(fg=BAD if report["mil"]["on"] or stored else OK)
-        if stored or report["mil"]["on"]:
-            self.alert.configure(fg=BAD)
-        blocks = [f"Check engine light: {mil}", f"Count reported by the computer: {report['mil']['count']}", ""]
-        for title, key in (("Stored codes. These turned the light on.", "stored"),
-                           ("Pending codes. Seen, but not stored yet.", "pending"),
-                           ("Permanent codes. They stay until the monitor passes.", "permanent")):
-            blocks.append(title)
-            hits = report[key]
-            if not hits:
-                blocks.append("  (none)")
-            for hit in hits:
-                blocks.append(f"  {hit.code}   {hit.category}")
-                blocks.append(f"  {hit.meaning}")
-                blocks.append(f"  module {hit.ecu}")
-                blocks.append("")
-        blocks.append("Clearing codes also clears the freeze frame. A permanent code can remain.")
-        self._set_text(self.code_text, "\n".join(blocks))
+        mode = self.archive_next
+        self.archive_next = "scan"
+        if mode != "skip":
+            try:
+                self._archive_scan(report)
+            except OSError as exc:
+                self.status.configure(text=f"Code history was not saved. {exc}")
+        self._refresh_history()
+        self._refresh_journal()
+        self._fill_code_tree(report, preamble="")
 
     def _show_ready(self, rows) -> None:
         self.ready_rows = list(rows)
@@ -1220,6 +1373,7 @@ class App:
                 self.log_label.configure(
                     text=f"Recording  {self.drive.count} samples at {self._sample_rate_text()}\n{self.drive.path}"
                 )
+        self._maybe_chime()
 
     def _mark_stale(self) -> None:
         for pid, gauge in self.gauges.items():
@@ -1428,11 +1582,342 @@ class App:
             "rows": rows,
             "fields": fields,
             "findings": findings,
+            "repairs": recent(self._selected().get("id") or "", limit=8, vehicle_name=self._selected().get("name") or ""),
         }
         html_path, md_path = write_report(logs_dir(), report_stem(self._selected()["name"], csv_path), context)
         self.status.configure(text=f"Report saved. {os.path.basename(html_path)} and {os.path.basename(md_path)}")
         if rows and self.pages["Charts"].winfo_ismapped():
             self.charts.show_findings(findings)
+
+    def _save_sound(self) -> None:
+        self.data["sound_alerts"] = bool(self.sound_var.get())
+        garage.save(self.data)
+        self._show_sound_state()
+
+    def _show_sound_state(self) -> None:
+        if self.sound_var.get():
+            self.sound_state.configure(text="Sound on", fg=WARN)
+        else:
+            self.sound_state.configure(text="Sound off", fg=MUTED)
+
+    def _maybe_chime(self) -> None:
+        if not self.sound_var.get():
+            return
+        for key in live_alert_keys(self.latest, self.unit_name, recording=self.drive is not None):
+            self.chime.notify(key)
+
+    def _archive_scan(self, report) -> None:
+        vehicle = self._selected()
+        protocol = self.link.facts.protocol or vehicle.get("detected_protocol") or vehicle.get("protocol") or ""
+        # Freeze frame arrives in its own event and is attached to this scan.
+        # Copying freeze_state here would keep the previous car's snapshot.
+        append_entry(make_entry(
+            event="scan",
+            vehicle=vehicle,
+            vin=self.link.facts.vin or vehicle.get("vin") or "",
+            protocol=protocol,
+            codes=report,
+            freeze_code="",
+            freeze=[],
+            latest=self.latest,
+        ))
+
+    def _remember_freeze(self, code, readings) -> None:
+        if attach_freeze(self._selected().get("id") or "", code or "", list(readings or [])):
+            self._refresh_history()
+
+    def _history_query(self) -> tuple[str, str]:
+        label = self.history_filter.get() if hasattr(self, "history_filter") else ""
+        if not label or label == "All vehicles":
+            return "", ""
+        for item in self.data["vehicles"]:
+            if item.get("name") == label:
+                return item.get("id") or "", item.get("name") or ""
+        return "", label
+
+    def _refresh_history_filter(self) -> None:
+        if not hasattr(self, "history_filter"):
+            return
+        names = [item["name"] for item in self.data["vehicles"]]
+        values = ["All vehicles", *names]
+        current = self.history_filter.get()
+        self.history_filter["values"] = values
+        if current not in values:
+            active = self._selected().get("name") or ""
+            self.history_filter.set(active if active in names else "All vehicles")
+
+    def _refresh_history(self) -> None:
+        if not hasattr(self, "history_tree"):
+            return
+        vehicle_id, vehicle_name = self._history_query()
+        entries = filter_entries(load_history()["entries"], vehicle_id, vehicle_name)
+        counts = code_counts(entries)
+        self._history_rows = {}
+        for child in self.history_tree.get_children():
+            self.history_tree.delete(child)
+        for entry in reversed(entries):
+            coded = []
+            repeat = False
+            seen = set()
+            for key in ("stored", "pending", "permanent"):
+                for hit in entry.get(key) or []:
+                    code = hit_code(hit)
+                    if not code or code in seen:
+                        continue
+                    seen.add(code)
+                    label = seen_label(counts.get(code, 0))
+                    if label:
+                        repeat = True
+                        coded.append(f"{code} {label}")
+                    else:
+                        coded.append(code)
+            iid = entry.get("id") or f"h{id(entry)}"
+            self._history_rows[iid] = entry
+            self.history_tree.insert(
+                "", "end", iid=iid,
+                values=(
+                    (entry.get("timestamp") or "").replace("T", " "),
+                    entry.get("event") or "",
+                    entry.get("vehicle_name") or "",
+                    ", ".join(coded) or "(none)",
+                ),
+                tags=("repeat",) if repeat else (),
+            )
+
+    def _fill_code_tree(self, report, preamble: str = "", vehicle_id: str = "", vehicle_name: str = "") -> None:
+        self._detail_preamble = preamble
+        if not vehicle_id and not vehicle_name:
+            vehicle = self._selected()
+            vehicle_id = vehicle.get("id") or ""
+            vehicle_name = vehicle.get("name") or ""
+        counts = code_counts(load_history()["entries"], vehicle_id, vehicle_name)
+        self._filling_codes = True
+        for child in self.code_tree.get_children():
+            self.code_tree.delete(child)
+        first = ""
+        index = 0
+        for where, key in (("Stored", "stored"), ("Pending", "pending"), ("Permanent", "permanent")):
+            for hit in report.get(key) or []:
+                code = hit_code(hit)
+                if not code:
+                    continue
+                label = seen_label(counts.get(code, 0))
+                iid = f"code-{index}"
+                index += 1
+                self.code_tree.insert("", "end", iid=iid, values=(code, where, label), tags=("repeat",) if label else ())
+                if not first:
+                    first = iid
+        self._filling_codes = False
+        if first:
+            self.code_tree.selection_set(first)
+            self._show_code_detail(self.code_tree.set(first, "code"))
+        else:
+            self._set_text(self.detail_text, preamble or "No codes in this snapshot.")
+
+    def _code_selected(self, _event=None) -> None:
+        if self._filling_codes:
+            return
+        selected = self.code_tree.selection()
+        if not selected:
+            return
+        self._show_code_detail(self.code_tree.set(selected[0], "code"))
+
+    def _show_code_detail(self, code: str) -> None:
+        body = format_detail(detail(code)) if code else ""
+        preamble = getattr(self, "_detail_preamble", "") or ""
+        self._set_text(self.detail_text, f"{preamble}\n\n{body}".strip())
+
+    def _show_latest_codes(self) -> None:
+        self._fill_code_tree(self.codes, preamble="")
+
+    def _selected_history_entry(self):
+        selected = self.history_tree.selection()
+        if not selected:
+            return None
+        return self._history_rows.get(selected[0])
+
+    def _history_selected(self, _event=None) -> None:
+        entry = self._selected_history_entry()
+        if not entry:
+            return
+        report = {
+            "mil": entry.get("mil") or {"on": False, "count": 0},
+            "stored": entry.get("stored") or [],
+            "pending": entry.get("pending") or [],
+            "permanent": entry.get("permanent") or [],
+        }
+        self._fill_code_tree(
+            report,
+            preamble=format_entry(entry),
+            vehicle_id=entry.get("vehicle_id") or "",
+            vehicle_name=entry.get("vehicle_name") or "",
+        )
+
+    def _history_text(self) -> str:
+        entry = self._selected_history_entry()
+        if entry:
+            return format_entry(entry)
+        vehicle_id, vehicle_name = self._history_query()
+        return format_entries(filter_entries(load_history()["entries"], vehicle_id, vehicle_name))
+
+    def _copy_history(self) -> None:
+        self._copy_text(self._history_text())
+        self.status.configure(text="Copied!")
+
+    def _export_history(self) -> None:
+        text = self._history_text()
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            defaultextension=".txt",
+            filetypes=[("Text", "*.txt"), ("All files", "*.*")],
+            title="Export code history",
+        )
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text if text.endswith("\n") else text + "\n")
+        self.status.configure(text=f"Exported {os.path.basename(path)}")
+
+    def _copy_text(self, text: str) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update_idletasks()
+
+    def _repair_payload(self) -> dict:
+        return {
+            "date": self.repair_date.get(),
+            "mileage": self.repair_miles.get(),
+            "title": self.repair_title.get(),
+            "notes": self.repair_notes.get("1.0", "end").strip(),
+        }
+
+    def _add_repair(self) -> None:
+        try:
+            add_entry(self._repair_payload(), self._selected())
+        except ValueError as exc:
+            self.status.configure(text=str(exc))
+            return
+        self.repair_title.set("")
+        self.repair_miles.set("")
+        self.repair_notes.delete("1.0", "end")
+        self._editing_repair = ""
+        self._refresh_journal()
+        self.status.configure(text="Repair saved.")
+
+    def _update_repair(self) -> None:
+        if not self._editing_repair:
+            self.status.configure(text="Select a repair in the timeline first.")
+            return
+        try:
+            updated = update_entry(self._editing_repair, self._repair_payload(), self._selected())
+        except ValueError as exc:
+            self.status.configure(text=str(exc))
+            return
+        if updated is None:
+            self.status.configure(text="That repair is no longer in the journal.")
+            return
+        self._refresh_journal()
+        self.status.configure(text="Repair updated.")
+
+    def _delete_repair(self) -> None:
+        if not self._editing_repair:
+            self.status.configure(text="Select a repair in the timeline first.")
+            return
+        if not messagebox.askyesno("Delete repair", "Delete this repair note?"):
+            return
+        delete_entry(self._editing_repair)
+        self._editing_repair = ""
+        self.repair_title.set("")
+        self.repair_notes.delete("1.0", "end")
+        self._refresh_journal()
+        self.status.configure(text="Repair deleted.")
+
+    def _refresh_journal(self) -> None:
+        if not hasattr(self, "timeline"):
+            return
+        vehicle = self._selected()
+        items = build_timeline(
+            load_history()["entries"],
+            load_journal()["entries"],
+            vehicle.get("id") or "",
+            vehicle.get("name") or "",
+        )
+        self._timeline_rows = {}
+        for child in self.timeline.get_children():
+            self.timeline.delete(child)
+        for item in reversed(items):
+            iid = item.get("id") or f"t{id(item)}"
+            self._timeline_rows[iid] = item
+            kind = {"scan": "Scan", "pre-clear": "Pre-clear", "cleared": "Cleared", "repair": "Repair"}.get(item["kind"], item["kind"])
+            self.timeline.insert(
+                "", "end", iid=iid,
+                values=((item.get("timestamp") or "").replace("T", " "), kind, item.get("title") or "", item.get("change") or ""),
+            )
+
+    def _timeline_selected(self, _event=None) -> None:
+        selected = self.timeline.selection()
+        if not selected:
+            return
+        item = self._timeline_rows.get(selected[0])
+        if not item:
+            return
+        self._set_text(self.timeline_detail, item.get("detail") or "")
+        repair = item.get("repair")
+        if not repair:
+            self._editing_repair = ""
+            return
+        self._editing_repair = repair.get("id") or ""
+        self.repair_date.set(repair.get("date") or "")
+        self.repair_miles.set(repair.get("mileage") or "")
+        self.repair_title.set(repair.get("title") or "")
+        self.repair_notes.delete("1.0", "end")
+        self.repair_notes.insert("1.0", repair.get("notes") or "")
+
+    def open_guided(self) -> None:
+        GuidedTests(self.root, self._guided_sample, self._save_guided, self.unit_name, lambda: self.connected)
+
+    def _guided_sample(self) -> dict:
+        from obd.guided import snapshot
+
+        return snapshot(self.latest)
+
+    def _save_guided(self, fields: dict) -> None:
+        add_entry(fields, self._selected())
+        self._refresh_journal()
+        self.status.configure(text="Saved the guided test to this vehicle's journal.")
+
+    def copy_summary(self, path=None, rows=None) -> None:
+        explicit = path is not None or rows is not None
+        if not explicit:
+            if getattr(self.charts, "path", ""):
+                path = self.charts.path
+                rows = list(self.charts.rows)
+            elif self.drive is not None:
+                path = self.drive.path
+            else:
+                path = self.last_log_path or self._latest_csv()
+        if rows is None and path:
+            _fields, rows = load_log(path)
+        rows = list(rows or [])
+        fields = list(rows[0].keys()) if rows else []
+        drive = drive_summary(rows, fields) if rows else None
+        findings = analyze(rows, fields) if rows else []
+        vehicle = self._selected()
+        repairs = recent(vehicle.get("id") or "", limit=1, vehicle_name=vehicle.get("name") or "")
+        freeze_code, freeze = self.freeze_state
+        text = format_summary(
+            vehicle_name=vehicle.get("name") or "",
+            vin=self.link.facts.vin or vehicle.get("vin") or "",
+            protocol=self.link.facts.protocol or vehicle.get("detected_protocol") or vehicle.get("protocol") or "",
+            codes=self.codes,
+            freeze_code=freeze_code or "",
+            freeze=list(freeze or []),
+            repair=repairs[-1] if repairs else None,
+            drive=drive,
+            findings=findings,
+        )
+        self._copy_text(text)
+        self.status.configure(text="Copied!")
 
     def close(self) -> None:
         try:

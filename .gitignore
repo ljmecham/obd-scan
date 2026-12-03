@@ -45,6 +45,8 @@ exports/
 *.sqlite
 *.sqlite3
 garage.json
+history.json
+journal.json
 settings.json
 config.local.json
 *.log
