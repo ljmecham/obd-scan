@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from typing import Optional
 
 from obd.link import channels_for
 from obd.paths import data_dir
@@ -49,6 +50,12 @@ def _empty() -> dict:
                 "dashboard_custom": False,
                 "protocol": "",
                 "detected_protocol": "",
+                "fingerprint": "",
+                "sample_hz": "1",
+                "displacement_l": "",
+                "packs": [],
+                "custom_pids": [],
+                "speed": {},
             }
         ],
     }
@@ -75,6 +82,12 @@ def load() -> dict:
         item.setdefault("dashboard", list(DEFAULT_DASH))
         item.setdefault("protocol", "")
         item.setdefault("detected_protocol", "")
+        item.setdefault("fingerprint", "")
+        item.setdefault("sample_hz", "1")
+        item.setdefault("displacement_l", "")
+        item.setdefault("packs", [])
+        item.setdefault("custom_pids", [])
+        item.setdefault("speed", {})
     return data
 
 
@@ -123,11 +136,95 @@ def add_vehicle(data: dict, name: str) -> dict:
         "dashboard_custom": False,
         "protocol": "",
         "detected_protocol": "",
+        "fingerprint": "",
+        "sample_hz": "1",
+        "displacement_l": "",
+        "packs": [],
+        "custom_pids": [],
+        "speed": {},
     }
     data["vehicles"].append(item)
     data["active"] = item["id"]
     save(data)
     return item
+
+
+def _norm_vin(vin: str) -> str:
+    return "".join(ch for ch in (vin or "").upper() if ch.isalnum())
+
+
+def pid_fingerprint(protocol_id: str, supported: set) -> str:
+    """Stable id for a pre-VIN vehicle: the bus plus the Mode 01 PIDs it reports."""
+    pids = ",".join(sorted(pid for pid in supported if pid))
+    return f"{(protocol_id or '').upper()}|{pids}"
+
+
+def match_vehicle(data: dict, vin: str = "", protocol_id: str = "", supported: Optional[set] = None) -> str:
+    """Return the garage id that this connection belongs to, or '' to stay put.
+
+    A VIN match wins. A vehicle with no VIN is matched on the protocol and the
+    supported-PID fingerprint saved the last time it connected. Two profiles
+    with the same fingerprint are left alone so one car cannot overwrite the other.
+    """
+    supported = supported or set()
+    vin_key = _norm_vin(vin)
+    if len(vin_key) >= 11:
+        hits = [item["id"] for item in data["vehicles"] if _norm_vin(item.get("vin", "")) == vin_key]
+        if len(hits) == 1:
+            return hits[0]
+        return ""
+    fingerprint = pid_fingerprint(protocol_id, supported)
+    if not protocol_id or not supported:
+        return ""
+    hits = [
+        item["id"]
+        for item in data["vehicles"]
+        if item.get("fingerprint") == fingerprint and not _norm_vin(item.get("vin", ""))
+    ]
+    if len(hits) == 1:
+        return hits[0]
+    return ""
+
+
+def apply_identity(vehicle: dict, vin: str, protocol_id: str, supported: set) -> str:
+    """Store VIN or fingerprint when this profile does not already belong to another car.
+
+    Returns '' when the identity was saved, 'vin-mismatch' or 'fingerprint-mismatch'
+    when saving would overwrite a different vehicle.
+    """
+    vin_key = _norm_vin(vin)
+    have = _norm_vin(vehicle.get("vin", ""))
+    if len(vin_key) >= 11:
+        if not have:
+            vehicle["vin"] = vin.strip().upper()
+            return ""
+        if have != vin_key:
+            return "vin-mismatch"
+        return ""
+    if have:
+        return ""
+    fingerprint = pid_fingerprint(protocol_id, supported)
+    if not protocol_id or not supported:
+        return ""
+    old = vehicle.get("fingerprint") or ""
+    if not old:
+        vehicle["fingerprint"] = fingerprint
+        return ""
+    if old != fingerprint:
+        return "fingerprint-mismatch"
+    return ""
+
+
+def adopt_vehicle(data: dict, vin: str, protocol_id: str, supported: set) -> tuple[dict, str]:
+    """Switch the active profile when VIN or fingerprint matches, then remember identity."""
+    target = match_vehicle(data, vin, protocol_id, supported)
+    note = ""
+    if target and target != data.get("active"):
+        data["active"] = target
+        note = "switched"
+    vehicle = active(data)
+    conflict = apply_identity(vehicle, vin, protocol_id, supported)
+    return vehicle, conflict or note
 
 
 def remove_vehicle(data: dict, vehicle_id: str) -> None:

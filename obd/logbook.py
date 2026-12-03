@@ -7,22 +7,43 @@ import os
 import time
 from typing import Iterable, Optional
 
+from obd.derived import DERIVED
 from obd.link import PIDS, Reading, convert
+from obd.packs import ACTIVE
 from obd.paths import logs_dir
 
-SKIP = {"time_s", "iso"}
+SKIP = {"time_s", "iso", "Event"}
+
+
+def _spec(pid: str) -> Optional[dict]:
+    if pid in DERIVED:
+        return DERIVED[pid]
+    if pid in ACTIVE:
+        return ACTIVE[pid]
+    return PIDS.get(pid)
 
 
 def column_name(pid: str, system: str) -> str:
     if pid == "RV":
         return "Battery (V)"
-    spec = PIDS.get(pid)
+    spec = _spec(pid)
     if spec is None:
         return pid
-    _value, unit = convert(0.0, spec["unit"], system) if spec["unit"] else (0.0, "")
-    if spec["unit"] == "s":
-        unit = "s"
+    unit = spec.get("unit") or ""
+    if pid == "DFE":
+        unit = "mpg" if system == "us" else "L/100km"
+    elif unit:
+        _value, unit = convert(0.0, unit, system)
+        if spec.get("unit") == "s":
+            unit = "s"
     return f"{spec['label']} ({unit})" if unit else spec["label"]
+
+
+def _loggable(pid: str) -> bool:
+    if pid == "RV" or pid in DERIVED or pid in ACTIVE:
+        return True
+    spec = PIDS.get(pid)
+    return bool(spec and spec.get("decode") is not None)
 
 
 class DriveLog:
@@ -32,14 +53,21 @@ class DriveLog:
         safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in vehicle).strip("_") or "vehicle"
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self.path = os.path.join(folder, f"{safe}-{stamp}.csv")
-        self.pids = [pid for pid in pids if pid == "RV" or (pid in PIDS and PIDS[pid]["decode"] is not None)]
+        self.pids = [pid for pid in pids if _loggable(pid)]
         self.names = {pid: column_name(pid, units) for pid in self.pids}
         self.started = time.time()
         self.count = 0
+        self._pending: list[str] = []
         self._handle = open(self.path, "w", newline="", encoding="utf-8")
-        self._writer = csv.DictWriter(self._handle, fieldnames=["time_s", "iso", *self.names.values()])
+        self._writer = csv.DictWriter(self._handle, fieldnames=["time_s", "iso", *self.names.values(), "Event"])
         self._writer.writeheader()
         self._handle.flush()
+
+    def mark(self, text: str) -> None:
+        """Attach a note to the next sample row so it lines up with that timestamp."""
+        cleaned = " ".join((text or "").split())
+        if cleaned:
+            self._pending.append(cleaned)
 
     def add(self, readings: list[Reading]) -> None:
         by_pid = {reading.pid: reading for reading in readings}
@@ -48,7 +76,9 @@ class DriveLog:
         row = {
             "time_s": f"{time.time() - self.started:.2f}",
             "iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "Event": "; ".join(self._pending),
         }
+        self._pending.clear()
         for pid, name in self.names.items():
             reading = by_pid.get(pid)
             if reading is None or reading.number is None:

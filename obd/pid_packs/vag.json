@@ -1,0 +1,46 @@
+{
+  "id": "vag",
+  "name": "VAG / Audi Mode 22",
+  "notes": "Starter UDS requests for VW and Audi controllers on the 7E0 header. Temperature PIDs use the usual offset scale. Each one stays off until that ECU returns a positive Mode 22 response, so a request it does not implement never joins the Mode 01 poll.",
+  "pids": [
+    {
+      "id": "2028",
+      "mode": "22",
+      "pid": "2028",
+      "header": "7E0",
+      "label": "Oil temperature",
+      "bytes": 2,
+      "formula": "AB/10-40",
+      "unit": "C",
+      "low": -40,
+      "high": 160,
+      "places": 1
+    },
+    {
+      "id": "1218",
+      "mode": "22",
+      "pid": "1218",
+      "header": "7E0",
+      "label": "Transmission temperature",
+      "bytes": 2,
+      "formula": "AB/10-40",
+      "unit": "C",
+      "low": -40,
+      "high": 160,
+      "places": 1
+    },
+    {
+      "id": "11B8",
+      "mode": "22",
+      "pid": "11B8",
+      "header": "7E0",
+      "label": "Charge air temperature",
+      "bytes": 1,
+      "formula": "A-40",
+      "unit": "C",
+      "low": -40,
+      "high": 120,
+      "places": 0
+    }
+  ]
+}

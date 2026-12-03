@@ -1050,7 +1050,9 @@ def _clock(seconds: float) -> str:
 # --- framing ----------------------------------------------------------------
 
 # Positive responses plus the negative-response service (0x7F).
-_SERVICE_BYTES = {0x41, 0x42, 0x43, 0x44, 0x46, 0x47, 0x49, 0x4A, 0x7F}
+# 0x62 is a positive Mode 22 reply. It is accepted so a custom pack can be
+# read, and it does not change how Mode 01 / 03 / 09 frames are parsed.
+_SERVICE_BYTES = {0x41, 0x42, 0x43, 0x44, 0x46, 0x47, 0x49, 0x4A, 0x62, 0x7F}
 _SERVICE_TOKENS = {f"{byte:02X}" for byte in _SERVICE_BYTES}
 
 # Whole status lines from the adapter. A line that also contains an OBD
@@ -1479,11 +1481,14 @@ class Link:
         self.facts = VehicleFacts()
         self.is_can = True
         self.protocol_id = ""
+        self.port_name = ""
+        self.custom_specs: list = []
         self._last_voltage = 0.0
         self._voltage_at = 0.0
         self.batch_ok = True
 
     def open(self, port: str) -> None:
+        self.port_name = port
         try:
             self.ser = serial.Serial(port, BAUD, timeout=0.1, write_timeout=2)
         except serial.SerialException as exc:
@@ -1926,21 +1931,35 @@ class Link:
             raise ScanError("The computer did not accept the clear request. Leave the key on and try again.")
 
     def live(self, pids, system, on_batch: Callable[[list[Reading]], None], on_error: Callable[[str], None], on_status: Optional[Callable[[str], None]] = None, period: Optional[Callable[[], float]] = None, on_sample: Optional[Callable[[list[Reading]], None]] = None) -> None:
+        from obd.tiers import TierScheduler, carry_forward
+
         self.stop.clear()
         misses = 0
+        scheduler = TierScheduler()
+        held: dict[str, Reading] = {}
         while not self.stop.is_set():
             started = time.monotonic()
-            current_pids = pids() if callable(pids) else pids
+            current_pids = list(pids() if callable(pids) else pids)
             current_system = system() if callable(system) else system
+            items = [(pid, "RV" if pid == "RV" else bus_of(pid)) for pid in current_pids if pid == "RV" or pid in PIDS]
+            due, slow_pids, include_slow = scheduler.due(items, time.monotonic())
+            custom_keys = [spec.key for spec in self.custom_specs]
             try:
                 # Stream chunks to the gauges when a separate sample callback
                 # will record the finished sweep. One callback still receives
                 # the whole sweep, which is what a slow pre-CAN cycle needs.
-                batch = self.poll(
-                    current_pids,
-                    current_system,
-                    on_partial=on_batch if on_sample else None,
-                )
+                # Slow PIDs are requested about every 8 seconds; their last
+                # value is carried into the sample so the CSV does not blink empty.
+                if due:
+                    batch = self.poll(
+                        due,
+                        current_system,
+                        on_partial=on_batch if on_sample else None,
+                    )
+                else:
+                    batch = []
+                if include_slow and self.custom_specs:
+                    batch = list(batch) + self.poll_custom(self.custom_specs, current_system)
             except ScanError:
                 misses += 1
                 self._after_miss(misses)
@@ -1948,20 +1967,31 @@ class Link:
                     on_status("The car stopped answering. Leave the key ON. The engine can stay off. Still trying.")
                 self._pause(0.4)
                 continue
-            except (serial.SerialException, OSError) as exc:
-                on_error(str(exc))
-                break
+            except (serial.SerialException, OSError):
+                # A USB blip or a key-off that drops the COM port should not end
+                # the CSV. Re-open the port and select the protocol that worked.
+                misses += 1
+                if on_status and not self.stop.is_set():
+                    on_status("The adapter dropped off. Reconnecting. This recording stays open.")
+                self._pause(0.6)
+                if self._reopen():
+                    misses = 0
+                    if on_status and not self.stop.is_set():
+                        on_status("")
+                continue
             if self.stop.is_set():
                 break
+            merged = carry_forward(list(batch), held, list(slow_pids) + custom_keys)
             engine = [reading for reading in batch if reading.pid != "RV"]
-            if engine:
+            if engine or (not due and merged):
                 if misses and on_status:
                     on_status("")
-                misses = 0
+                if engine:
+                    misses = 0
                 if on_sample:
-                    on_sample(batch)
+                    on_sample(merged)
                 else:
-                    on_batch(batch)
+                    on_batch(merged)
             else:
                 misses += 1
                 self._after_miss(misses)
@@ -1970,13 +2000,127 @@ class Link:
                         on_status("The car is not answering. Turn the key to ON. Live data works with the engine off.")
                     on_batch(batch)
             wait = sample_period(period() if period else 1.0)
-            self._pause(wait - (time.monotonic() - started))
+            self._pause(max(0.0, wait - (time.monotonic() - started)))
 
     def _after_miss(self, misses: int) -> None:
-        if misses == 3 and self.protocol_id:
+        if misses >= 6 and misses % 3 == 0:
+            self._reopen()
+        elif misses % 3 == 0 and self.protocol_id:
             self._wake_bus()
         else:
             self._recover_locked()
+
+    def _restore_header(self) -> None:
+        """Put back the functional header after a custom Mode 22 request."""
+        if not self.is_can:
+            return
+        if self.protocol_id in ("7", "9"):
+            self._ok("ATSH18DB33F1")
+        else:
+            self._ok("ATSH7DF")
+
+    def poll_custom(self, specs, system: str) -> list[Reading]:
+        """Read Mode 22 pack PIDs. A negative reply skips that PID only."""
+        from obd.packs import reading_from_pack, response_payload
+
+        readings: list[Reading] = []
+        with self.lock:
+            for spec in specs:
+                if self.stop.is_set():
+                    break
+                changed = False
+                try:
+                    if getattr(spec, "header", "") and self.is_can:
+                        self._ok(f"ATSH{spec.header}")
+                        changed = True
+                    lines = self._optional(f"{spec.mode}{spec.pid}", 2.0 if self.is_can else 3.5)
+                    payload = response_payload(lines, self.is_can, spec.mode, spec.pid)
+                    if not payload:
+                        continue
+                    made = reading_from_pack(spec, payload, system)
+                    if made:
+                        readings.append(made)
+                except (ScanError, serial.SerialException, OSError, ValueError):
+                    continue
+                finally:
+                    if changed:
+                        self._restore_header()
+        return readings
+
+    def probe_custom(self, specs, system: str = "metric") -> list:
+        """Return the pack PIDs that answered with a positive response."""
+        found = self.poll_custom(specs, system)
+        return [reading.pid for reading in found]
+
+    def measure_speed(self, pids: list[str], system: str = "metric", dwell: float = 3.0) -> dict:
+        """Time single requests for about ``dwell`` seconds, then one fast-tier sweep.
+
+        The sweep is the full fast channel list, which on a J1850 bus is the
+        number that decides the logging rate. The dashboard uses a 3 second dwell.
+        """
+        from obd.speed import median, recommend
+        from obd.tiers import classify
+
+        fast: list[str] = []
+        seen: set[str] = set()
+        for pid in pids:
+            if pid == "RV" or pid not in PIDS:
+                continue
+            bus = bus_of(pid)
+            if classify(pid, bus) != "fast" or bus not in PID_BYTES or bus in seen:
+                continue
+            seen.add(bus)
+            fast.append(bus)
+        if not fast:
+            fast = [pid for pid in pids if pid in PID_BYTES][:4]
+        probe = fast[0] if fast else "0C"
+        samples: list[float] = []
+        window = time.monotonic()
+        with self.lock:
+            while True:
+                elapsed = time.monotonic() - window
+                if len(samples) >= 3 and elapsed >= dwell:
+                    break
+                if elapsed >= dwell + 1.5 or len(samples) >= 8:
+                    break
+                started_one = time.monotonic()
+                self._pid_payload([probe], 2.5 if self.is_can else 4.0)
+                samples.append((time.monotonic() - started_one) * 1000.0)
+        started_sweep = time.monotonic()
+        self.poll(fast, system)
+        sweep = time.monotonic() - started_sweep
+        return recommend(
+            sweep,
+            latency_ms=median(samples),
+            fast_count=len(fast),
+            request_count=len(samples),
+        ).as_dict()
+
+    def _reopen(self) -> bool:
+        """Re-open the COM port and select the protocol that last answered."""
+        port = self.port_name
+        if not port or self.stop.is_set():
+            return False
+        try:
+            if self.ser is not None:
+                try:
+                    self.ser.close()
+                except (serial.SerialException, OSError):
+                    pass
+                self.ser = None
+            self.open(port)
+        except ScanError:
+            return False
+        with self.lock:
+            if not self._probe():
+                return False
+            for setup in ("ATE0", "ATL0", "ATS1", "ATH1", "ATCAF1", "ATAT2", "ATNL"):
+                self._ok(setup)
+            if self.protocol_id:
+                self._apply_protocol_quirks(self.protocol_id)
+                self._ok(f"ATSP{self.protocol_id}")
+            lines = self._optional("0100", 4.0 if self.is_can else 8.0)
+            return _has_pid00(interpret(lines, self.is_can))
 
     def _wake_bus(self) -> bool:
         """Re-select the protocol that already worked and ask for PID 00 again."""
@@ -2030,9 +2174,17 @@ class Link:
 
 
 def sample_period(hz) -> float:
-    """Seconds between samples. 1 Hz is the default. The bus cannot usefully go past 10 Hz."""
+    """Seconds between samples. 1 Hz is the default. The bus cannot usefully go past 10 Hz.
+
+    ``sweep`` waits only as long as the bus sweep itself takes.
+    """
+    from obd.speed import rate_code
+
+    coded = rate_code(hz)
+    if str(coded).strip().lower() in ("sweep", "every", "every sweep"):
+        return 0.0
     try:
-        rate = float(hz)
+        rate = float(coded)
     except (TypeError, ValueError):
         rate = 1.0
     if rate != rate:  # NaN

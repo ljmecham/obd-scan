@@ -14,14 +14,24 @@ Setup
 
 Recording a drive
 1. On the Dashboard, press Start recording. Press Stop recording when the drive is done.
-2. Samples per second is 1 unless you change it. That is one row per second, which is enough for a 15 or 30 minute drive.
-3. Leave the key ON when you shut the engine off if you still want temperatures and pressures. Turning the key fully off stops the car from answering. The program keeps trying until the key is back ON.
-4. For a hot no-start, keep recording through the drive, the shutdown, and the failed restart while you crank with the key ON.
-5. Stop recording before you close the program. The chart opens by itself.
-6. The CSV file is in the logs folder next to this program. Excel can open that same file.
+2. The log rate starts at 1 Hz (1.0 s). Press Speed check while connected to measure this laptop, the adapter, and the car, then press Apply recommended. Every sweep means "as fast as the bus can finish," which is the right choice on a slow J1850 truck.
+3. Press Mark event, or one of Idle, WOT, Stumble, Hot crank, or Note, while recording. Space does the same thing when you are not typing. The note is written on that sample's Event column.
+4. Leave the key ON when you shut the engine off if you still want temperatures and pressures. If the adapter drops or the key cycles off, the program reopens the port and keeps the same CSV, with a gap instead of a new file.
+5. For a hot no-start, keep recording through the drive, the shutdown, and the failed restart while you crank with the key ON.
+6. Stop recording before you close the program. The chart opens by itself.
+7. Export report writes an HTML file and a Markdown summary in the logs folder, next to the CSV.
 
 Charts
-The chart opens on one channel, such as coolant temperature versus time, with numbers on both axes. Use the Channel list to switch to throttle, fuel pressure, or any other saved column. Overlay draws several channels on one graph; each line is scaled to its own low and high, and the legend shows those numbers. Move the mouse across the chart to read the value at that moment.
+The chart opens on one channel, such as coolant temperature versus time, with numbers on both axes. Use the Channel list to switch to throttle, fuel pressure, or any other saved column. Overlay draws several channels on one graph; each line is scaled to its own low and high, and the legend shows those numbers. Dual axis puts two channels in their own units, one on each side. Drag across the chart to zoom in time. The wheel zooms, shift plus the wheel pans, and Reset zoom shows the whole drive. The line under the chart is the min, median, and max of what is on screen. Move the mouse across the chart to read the value at that moment. Event markers show up as dashed lines. Analyze log reads the open CSV and describes vacuum-leak, warmup, charging, and oxygen patterns in plain language.
+
+Port and vehicles
+Scan ports looks for an ELM327 by sending ATI. Auto does that when you press Connect. The Protocol list is still there for a 2001 GM truck (SAE J1850 VPW) or a 2005 Audi (CAN 11-bit 500k). A car with a VIN switches to the garage entry that has that VIN. A car without a VIN, such as a 2001 Sonoma, is matched by the protocol and the PIDs it supports, so connecting does not overwrite the other car.
+
+Gauges
+Each gauge shows the value, the unit, a sparkline of the last minute, and a range bar. The card turns amber, then red, when total fuel trim, coolant, oil temperature, or running voltage crosses a limit. Total fuel trim, boost or vacuum, volumetric efficiency, and instant fuel economy are added when the car supports the readings they are built from. Type the engine size in liters on the left so volumetric efficiency can use airflow. Rpm, speed, load, throttle, manifold pressure, airflow, fuel trim, fuel pressure, oxygen, and timing are read every pass. Coolant, intake air, barometric pressure, fuel level, and voltage are read about every 8 seconds, and the last value is written into the rows in between so a slow bus can still log quickly.
+
+Custom PIDs
+Custom PIDs on the left loads Mode 22 packs. GM and VAG starter packs are included. Probe now asks the car, and only a PID that answers is added. One the car does not support stays off, and the normal Mode 01 list is unchanged. Extra JSON packs can sit in a pid_packs folder next to this program.
 
 Useful rows for a car that runs rich and will not restart once it is hot
 Engine speed, coolant, intake air, short and long fuel trim, oxygen sensors, throttle, fuel pressure or fuel rail pressure, manifold pressure or airflow, and battery voltage.
