@@ -1,0 +1,25 @@
+OBD Dashboard
+
+This program reads a car through a USB OBD-II cable. It works with the engine running and with the engine off, as long as the key is ON.
+
+Setup
+1. Plug the cable into the car and into the laptop.
+2. Turn the key to ON. You do not have to start the engine.
+3. Double-click OBDDashboard.exe.
+4. If it does not connect, open the port list, choose the USB serial port, and press Connect.
+
+Recording a drive
+1. Open the Log tab and check Record this drive.
+2. Drive normally. A 15 or 30 minute recording is fine.
+3. Leave the key ON when you shut the engine off if you still want temperatures and pressures. Turning the key fully off stops the car from answering. The program keeps trying until the key is back ON.
+4. For a hot no-start, keep recording through the drive, the shutdown, and the failed restart while you crank with the key ON.
+5. Uncheck Record this drive when you are done. The chart opens by itself.
+6. The CSV file is in the logs folder next to this program. Excel can open that same file.
+
+Charts
+Open the Charts tab, press Open log, and check the items you want drawn on top of each other. Each line is scaled to its own low and high, so coolant and throttle can be compared on one graph. Move the mouse across the chart to read the values at that moment.
+
+Useful rows for a car that runs rich and will not restart once it is hot
+Engine speed, coolant, intake air, short and long fuel trim, oxygen sensors, throttle, fuel pressure or fuel rail pressure, manifold pressure or airflow, and battery voltage.
+
+The program does not clear codes unless you press Clear codes and confirm it. Clearing codes also clears the freeze frame.

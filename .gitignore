@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+.python-version
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+htmlcov/
+
+# Installer-selected interpreter. Each computer has its own.
+python-path.txt
+
+# PyInstaller and other build output
+build/
+dist/
+*.spec
+*.manifest
+*.exe
+*.zip
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# Local driving data and settings. These stay on the laptop that recorded them.
+logs/
+exports/
+*.csv
+*.tsv
+*.db
+*.sqlite
+*.sqlite3
+garage.json
+settings.json
+config.local.json
+*.log
+
+# OS and editors
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
