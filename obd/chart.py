@@ -10,7 +10,7 @@ import os
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from obd.logbook import SKIP, decimate, load_csv, series_points
+from obd.logbook import SKIP, compare_logs, decimate, format_comparison, load_csv, series_points
 from obd.theme import ACCENT, BG, CARD, FONT, GRID, MONO, MUTED, PANEL, TEXT, TRACK, WARN
 
 PALETTE = ["#7eb6ff", "#3dd68c", "#e8a838", "#ff5c5c", "#c58bff", "#4ad4d4", "#f4f7fb", "#ff8bd2"]
@@ -89,10 +89,11 @@ def window_stats(points: list[tuple[float, float]], t0: float, t1: float) -> dic
 
 
 class ChartPage:
-    def __init__(self, page: tk.Frame, button, on_analyze=None, on_export=None):
+    def __init__(self, page: tk.Frame, button, on_analyze=None, on_export=None, on_copy=None):
         self.page = page
         self.on_analyze = on_analyze
         self.on_export = on_export
+        self.on_copy = on_copy
         self.path = ""
         self.rows: list[dict[str, str]] = []
         self.names: list[str] = []
@@ -108,6 +109,8 @@ class ChartPage:
         button(tools, "Reset zoom", self.reset_zoom).pack(side="left", padx=(8, 0))
         button(tools, "Analyze log", self.analyze).pack(side="left", padx=(8, 0))
         button(tools, "Export report", self.export).pack(side="left", padx=(8, 0))
+        button(tools, "Compare logs", self.compare_dialog).pack(side="left", padx=(8, 0))
+        button(tools, "Copy summary", self.copy_summary).pack(side="left", padx=(8, 0))
         self.file_label = tk.Label(tools, text="No log open", bg=BG, fg=MUTED, font=(FONT, 10))
         self.file_label.pack(side="left", padx=10)
 
@@ -230,6 +233,78 @@ class ChartPage:
             self.on_export(self.path, self.rows)
             return
         self.analyze()
+
+    def copy_summary(self) -> None:
+        if self.on_copy:
+            self.on_copy(self.path, self.rows)
+
+    def compare_dialog(self) -> None:
+        window = tk.Toplevel(self.page.winfo_toplevel())
+        window.title("Compare logs")
+        window.configure(bg=BG)
+        window.geometry("820x480")
+        window.transient(self.page.winfo_toplevel())
+        before = tk.StringVar(value=self.path)
+        after = tk.StringVar()
+        note = tk.StringVar(value="Log A is before. Log B is after. Only channels present in both files are compared.")
+
+        def row(parent, label, variable):
+            line = tk.Frame(parent, bg=BG)
+            line.pack(fill="x", padx=12, pady=4)
+            tk.Label(line, text=label, bg=BG, fg=MUTED, font=(FONT, 10), width=10, anchor="w").pack(side="left")
+            tk.Entry(
+                line, textvariable=variable, bg=CARD, fg=TEXT, insertbackground=TEXT,
+                bd=0, font=(FONT, 10), highlightthickness=1, highlightbackground=TRACK,
+            ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+            def browse() -> None:
+                path = filedialog.askopenfilename(
+                    parent=window,
+                    filetypes=[("CSV logs", "*.csv"), ("All files", "*.*")],
+                    title=f"Choose {label}",
+                )
+                if path:
+                    variable.set(path)
+
+            tk.Button(
+                line, text="Browse", command=browse, bg=PANEL, fg=TEXT, bd=0, padx=10, pady=4, font=(FONT, 10),
+            ).pack(side="left")
+
+        row(window, "Before", before)
+        row(window, "After", after)
+        tk.Label(window, textvariable=note, bg=BG, fg=MUTED, font=(FONT, 10), anchor="w").pack(fill="x", padx=12, pady=(0, 6))
+        tree = ttk.Treeview(window, columns=("metric", "before", "after", "delta"), show="headings", height=12)
+        for column, heading, width in (
+            ("metric", "Metric", 280),
+            ("before", "Before", 160),
+            ("after", "After", 160),
+            ("delta", "Delta", 160),
+        ):
+            tree.heading(column, text=heading)
+            tree.column(column, width=width, anchor="w")
+        tree.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+        def run() -> None:
+            for item in tree.get_children():
+                tree.delete(item)
+            left, right = before.get().strip(), after.get().strip()
+            if not left or not right or not os.path.exists(left) or not os.path.exists(right):
+                note.set("Choose two CSV logs that are already on this computer.")
+                return
+            try:
+                fields_a, rows_a = load_csv(left)
+                fields_b, rows_b = load_csv(right)
+                result = compare_logs(rows_a, fields_a, rows_b, fields_b)
+            except OSError as exc:
+                note.set(str(exc))
+                return
+            for item in result["rows"]:
+                tree.insert("", "end", values=(item["metric"], item["before"], item["after"], item["delta"]))
+            note.set(format_comparison(result).splitlines()[0] + f"  ·  {len(result['rows'])} rows")
+
+        tk.Button(
+            window, text="Compare", command=run, bg=ACCENT, fg="#0e141b", bd=0, padx=12, pady=6, font=(FONT, 10, "bold"),
+        ).pack(anchor="w", padx=12, pady=(0, 12))
 
     def show_findings(self, findings) -> None:
         self._show_findings(findings)

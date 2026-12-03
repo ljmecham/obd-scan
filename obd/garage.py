@@ -39,6 +39,7 @@ def _empty() -> dict:
     return {
         "units": "us",
         "port": "COM3",
+        "sound_alerts": False,
         "active": "liberty",
         "vehicles": [
             {
@@ -71,6 +72,7 @@ def load() -> dict:
         data = json.load(handle)
     data.setdefault("units", "us")
     data.setdefault("port", "COM3")
+    data.setdefault("sound_alerts", False)
     data.setdefault("vehicles", [])
     if not data["vehicles"]:
         data = _empty()
