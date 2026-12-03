@@ -7,6 +7,10 @@ Setup
 2. Turn the key to ON. You do not have to start the engine.
 3. Double-click OBDDashboard.exe.
 4. If it does not connect, open the port list, choose the USB serial port, and press Connect.
+5. Leave Protocol on Auto. If Auto does not find the car, pick its bus and press Connect again.
+   A 2001 GM truck (Sonoma, S10, and most GM cars of that era) is SAE J1850 VPW.
+   A 2005 Audi A4 2.0T is CAN 11-bit 500k.
+   The program skips live-data items the car does not support. A 2001 GM often has no VIN and no fuel-rail-pressure reading. That is normal, and the gauges it does support still record.
 
 Recording a drive
 1. On the Dashboard, press Start recording. Press Stop recording when the drive is done.

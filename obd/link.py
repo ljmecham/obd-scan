@@ -27,6 +27,44 @@ PROTOCOL_NAMES = {
     "A": "SAE J1939",
 }
 
+# Shown in the protocol menu. Automatic is the default.
+PROTOCOL_OPTIONS = (
+    ("", "Auto"),
+    ("6", "CAN 11-bit 500k"),
+    ("2", "SAE J1850 VPW (GM)"),
+    ("1", "SAE J1850 PWM (Ford)"),
+    ("3", "ISO 9141-2"),
+    ("5", "KWP2000 fast"),
+    ("4", "KWP2000 5-baud"),
+    ("7", "CAN 29-bit 500k"),
+    ("8", "CAN 11-bit 250k"),
+    ("9", "CAN 29-bit 250k"),
+)
+
+# After automatic search fails, try the buses a light-duty OBD-II car can use.
+# CAN 11/500 and J1850 VPW are first so a 2005 Audi and a 2001 GM truck are
+# not stuck behind a slow 5-baud K-line init.
+FALLBACK_ORDER = ("6", "2", "1", "3", "5", "4", "7", "8", "9")
+
+# Seconds to wait for the first 0100 on that bus. The adapter returns as soon
+# as a module answers; these are the give-up times.
+PROTOCOL_TIMEOUTS = {
+    "0": 35.0,
+    "1": 6.0,
+    "2": 6.0,
+    "3": 11.0,
+    "4": 13.0,
+    "5": 7.0,
+    "6": 5.0,
+    "7": 5.0,
+    "8": 5.0,
+    "9": 5.0,
+}
+
+# K-line protocols may legally exceed 7 data bytes. J1850 must not.
+KLINE = set("345")
+J1850 = set("12")
+
 
 class ScanError(Exception):
     pass
@@ -79,6 +117,11 @@ class VehicleFacts:
     voltage: Optional[float] = None
     supported: set[str] = field(default_factory=set)
     adapter: str = ""
+    # Mode 09 (VIN and calibration) is optional. A 2001 GM PCM does not have it.
+    info_supported: bool = False
+    # "auto", "selected" (the protocol we asked for answered), or "fallback".
+    detected_how: str = ""
+    attempts: tuple[str, ...] = ()
 
 
 # --- mode 06 unit and scaling (SAE J1979) ---------------------------------
@@ -392,15 +435,163 @@ def _clock(seconds: float) -> str:
 
 # --- framing ----------------------------------------------------------------
 
-_NOISE = ("SEARCHING", "BUS INIT", "UNABLE", "NO DATA", "ERROR", "STOPPED", "?", "ELM", "OK")
+# Positive responses plus the negative-response service (0x7F).
+_SERVICE_BYTES = {0x41, 0x42, 0x43, 0x44, 0x46, 0x47, 0x49, 0x4A, 0x7F}
+_SERVICE_TOKENS = {f"{byte:02X}" for byte in _SERVICE_BYTES}
+
+# Whole status lines from the adapter. A line that also contains an OBD
+# header is kept: some clones glue "SEARCHING..." onto the first frame.
+_STATUS_MARKERS = (
+    "SEARCHING",
+    "BUS INIT",
+    "UNABLE",
+    "NO DATA",
+    "ERROR",
+    "STOPPED",
+    "BUFFER FULL",
+    "ACT ALERT",
+    "LV RESET",
+    "?",
+)
 
 
 def _tokens(line: str) -> list[str]:
     out = []
-    for token in line.upper().split():
+    for token in line.upper().replace(":", " ").split():
         if 1 <= len(token) <= 8 and all(ch in "0123456789ABCDEF" for ch in token):
             out.append(token)
     return out
+
+
+def _legacy_bytes(tokens: list[str]) -> Optional[list[int]]:
+    """J1850 / ISO / KWP lines are one byte per token. A 3-nibble CAN id is not."""
+    if not tokens or any(len(token) != 2 for token in tokens):
+        return None
+    try:
+        return [int(token, 16) for token in tokens]
+    except ValueError:
+        return None
+
+
+def _legacy_header(tokens: list[str]) -> bool:
+    raw = _legacy_bytes(tokens)
+    if not raw:
+        return False
+    # ISO 9141 and J1850: priority, tester 0x6B, ecu, service.
+    # KWP with the length in the format byte: format, tester 0xF1, ecu, service.
+    if len(raw) >= 4 and raw[1] in (0x6B, 0xF1) and raw[3] in _SERVICE_BYTES:
+        return True
+    # KWP with a separate length byte: format (length bits clear), tester, ecu, length, service.
+    if (
+        len(raw) >= 5
+        and (raw[0] & 0x80)
+        and (raw[0] & 0x3F) == 0
+        and raw[1] in (0xF1, 0x33)
+        and raw[4] in _SERVICE_BYTES
+    ):
+        return True
+    return False
+
+
+def _can_header(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    # 11-bit ids are 3 hex digits (7E8). A packed 29-bit id is 8 (18DAF110).
+    if len(tokens[0]) in (3, 8):
+        return True
+    # Spaced 29-bit id, the form ELM327 prints when spaces are on: 18 DA F1 10.
+    if len(tokens) >= 4 and tokens[0] in ("18", "19") and tokens[1] in ("DA", "DB", "D8", "D0"):
+        return True
+    return False
+
+
+def _status_line(line: str) -> bool:
+    upper = line.upper().strip()
+    if not upper or upper in ("OK", ">", "ELM327"):
+        return True
+    tokens = _tokens(upper)
+    if _legacy_header(tokens) or _can_header(tokens):
+        return False
+    if tokens and tokens[0] in _SERVICE_TOKENS and len(tokens) >= 2:
+        return False
+    return any(marker in upper for marker in _STATUS_MARKERS)
+
+
+def _legacy_message(tokens: list[str]) -> Optional[tuple[str, bytes]]:
+    raw = _legacy_bytes(tokens)
+    if not raw:
+        return None
+    if (
+        len(raw) >= 5
+        and (raw[0] & 0x80)
+        and (raw[0] & 0x3F) == 0
+        and raw[1] in (0xF1, 0x33)
+        and raw[4] in _SERVICE_BYTES
+    ):
+        length = raw[3]
+        data = raw[4:4 + length] if 0 < length <= len(raw) - 4 else raw[4:]
+        if data and data[0] in _SERVICE_BYTES:
+            return f"{raw[2]:02X}", bytes(data)
+    # 3-byte header. Checked before the headerless form because J1850 PWM
+    # uses priority 0x41, which is also the mode-01 response service.
+    if len(raw) >= 4 and raw[1] in (0x6B, 0xF1) and raw[3] in _SERVICE_BYTES:
+        return f"{raw[2]:02X}", bytes(raw[3:])
+    if raw[0] in _SERVICE_BYTES:
+        return "ECU", bytes(raw)
+    return None
+
+
+def _split_can(tokens: list[str]) -> Optional[tuple[str, list[int]]]:
+    if len(tokens) >= 2 and len(tokens[0]) in (3, 8):
+        try:
+            return tokens[0], [int(token, 16) for token in tokens[1:]]
+        except ValueError:
+            return None
+    if (
+        len(tokens) >= 5
+        and tokens[0] in ("18", "19")
+        and tokens[1] in ("DA", "DB", "D8", "D0")
+        and all(len(token) == 2 for token in tokens[:4])
+    ):
+        try:
+            return "".join(tokens[:4]), [int(token, 16) for token in tokens[4:]]
+        except ValueError:
+            return None
+    return None
+
+
+def _absorb_can(messages: list[tuple[str, bytes]], pending: dict, ecu: str, body: list[int]) -> None:
+    pci = body[0]
+    kind = pci >> 4
+    rest = body[1:]
+    if kind == 0 and rest:
+        length = pci & 0x0F
+        data = bytes(rest[:length])
+        if data and data[0] in _SERVICE_BYTES:
+            messages.append((ecu, data))
+            return
+    if kind == 1 and rest:
+        total = ((pci & 0x0F) << 8) | rest[0]
+        pending[ecu] = {"need": total, "data": bytearray(rest[1:]), "next": 1}
+        if len(pending[ecu]["data"]) >= total:
+            messages.append((ecu, bytes(pending[ecu]["data"][:total])))
+            del pending[ecu]
+        return
+    if kind == 2 and ecu in pending:
+        state = pending[ecu]
+        seq = pci & 0x0F
+        if seq == state["next"]:
+            state["data"].extend(rest)
+            state["next"] = (seq + 1) & 0x0F
+            if len(state["data"]) >= state["need"]:
+                messages.append((ecu, bytes(state["data"][: state["need"]])))
+                del pending[ecu]
+        return
+    if kind == 3:
+        return
+    # CAN auto-format already removed the PCI byte.
+    if body[0] in _SERVICE_BYTES:
+        messages.append((ecu, bytes(body)))
 
 
 def payloads(lines: list[str], is_can: bool) -> list[tuple[str, bytes]]:
@@ -408,65 +599,64 @@ def payloads(lines: list[str], is_can: bool) -> list[tuple[str, bytes]]:
     messages: list[tuple[str, bytes]] = []
     if not is_can:
         for line in lines:
-            if any(flag in line.upper() for flag in _NOISE):
+            if _status_line(line):
                 continue
-            tokens = _tokens(line)
-            if len(tokens) >= 4 and len(tokens[0]) == 2 and tokens[3] in ("41", "42", "43", "46", "47", "49", "4A"):
-                messages.append((tokens[2], bytes(int(t, 16) for t in tokens[3:])))
-            elif tokens and tokens[0] in ("41", "42", "43", "46", "47", "49", "4A"):
-                messages.append(("ECU", bytes(int(t, 16) for t in tokens)))
+            parsed = _legacy_message(_tokens(line))
+            if parsed:
+                messages.append(parsed)
         return messages
 
     pending: dict[str, dict] = {}
-    order: list[str] = []
     for line in lines:
-        upper = line.upper()
-        if any(flag in upper for flag in _NOISE):
+        if _status_line(line):
             continue
         tokens = _tokens(line)
-        if len(tokens) < 2:
+        # A J1850/ISO/KWP header must not be read as CAN. Priority 0x41 on
+        # J1850 PWM otherwise looks like a CAN service byte.
+        if _legacy_header(tokens):
             continue
-        ecu = tokens[0]
-        try:
-            pci = int(tokens[1], 16)
-            rest = [int(token, 16) for token in tokens[2:]]
-        except ValueError:
+        split = _split_can(tokens)
+        if split is None:
+            if tokens and tokens[0] in _SERVICE_TOKENS:
+                try:
+                    messages.append(("ECU", bytes(int(token, 16) for token in tokens)))
+                except ValueError:
+                    pass
+            elif len(tokens) > 1 and tokens[1] in _SERVICE_TOKENS and len(tokens[0]) <= 3:
+                try:
+                    messages.append((tokens[0], bytes(int(token, 16) for token in tokens[1:])))
+                except ValueError:
+                    pass
             continue
-        kind = pci >> 4
-        if kind == 0:
-            length = pci & 0x0F
-            data = bytes(rest[:length])
-            if data and data[0] in (0x41, 0x42, 0x43, 0x46, 0x47, 0x49, 0x4A, 0x7F):
-                messages.append((ecu, data))
-                continue
-        if kind == 1 and rest:
-            total = ((pci & 0x0F) << 8) | rest[0]
-            pending[ecu] = {"need": total, "data": bytearray(rest[1:]), "next": 1}
-            if ecu not in order:
-                order.append(ecu)
-            if len(pending[ecu]["data"]) >= total:
-                messages.append((ecu, bytes(pending[ecu]["data"][:total])))
-                del pending[ecu]
-            continue
-        if kind == 2 and ecu in pending:
-            state = pending[ecu]
-            seq = pci & 0x0F
-            if seq == state["next"]:
-                state["data"].extend(rest)
-                state["next"] = (seq + 1) & 0x0F
-                if len(state["data"]) >= state["need"]:
-                    messages.append((ecu, bytes(state["data"][: state["need"]])))
-                    del pending[ecu]
-            continue
-        # CAN auto-format already removed the PCI byte.
-        if tokens[0] in ("41", "42", "43", "46", "47", "49", "4A") or (
-            len(tokens) > 1 and tokens[1] in ("41", "42", "43", "46", "47", "49", "4A")
-        ):
-            if tokens[0] in ("41", "42", "43", "46", "47", "49", "4A"):
-                messages.append(("ECU", bytes(int(t, 16) for t in tokens)))
-            else:
-                messages.append((tokens[0], bytes(int(t, 16) for t in tokens[1:])))
+        ecu, body = split
+        if body:
+            _absorb_can(messages, pending, ecu, body)
     return messages
+
+
+def interpret(lines: list[str], is_can: Optional[bool] = None) -> list[tuple[str, bytes]]:
+    """Pick a framer. Pass None only while the protocol is still unknown."""
+    if is_can is True:
+        return payloads(lines, True)
+    if is_can is False:
+        return payloads(lines, False)
+    legacy_like = False
+    can_like = False
+    for line in lines:
+        tokens = _tokens(line)
+        legacy_like = legacy_like or bool(_legacy_header(tokens))
+        can_like = can_like or _can_header(tokens)
+    if legacy_like and not can_like:
+        return payloads(lines, False)
+    if can_like and not legacy_like:
+        return payloads(lines, True)
+    can = payloads(lines, True)
+    legacy = payloads(lines, False)
+    if _has_pid00(legacy) and not _has_pid00(can):
+        return legacy
+    if _has_positive(can):
+        return can
+    return legacy or can
 
 
 def _prefer(messages: list[tuple[str, bytes]], service: int) -> list[tuple[str, bytes]]:
@@ -566,8 +756,32 @@ def ascii_field(data: bytes, service_pid: int) -> str:
     return " ".join("".join(chars).replace(" -", " - ").split())
 
 
-def supported_from_bitmap(base: int, data: bytes) -> set[int]:
-    if len(data) < 6 or data[0] != 0x41 or data[1] != base:
+def join_info(messages: list[tuple[str, bytes]], pid: int) -> str:
+    """Join mode-09 frames. CAN is usually one frame; J1850 and ISO send several."""
+    by_ecu: dict[str, list[tuple[int, str]]] = {}
+    for ecu, data in messages:
+        if len(data) < 3 or data[0] != 0x49 or data[1] != pid:
+            continue
+        text = ascii_field(data, pid)
+        if not text:
+            continue
+        by_ecu.setdefault(ecu, []).append((data[2], text))
+    if not by_ecu:
+        return ""
+    frames = next(iter(by_ecu.values()))
+    frames.sort()
+    seen: set[int] = set()
+    parts: list[str] = []
+    for index, text in frames:
+        if index in seen:
+            continue
+        seen.add(index)
+        parts.append(text)
+    return "".join(parts).strip()
+
+
+def supported_from_bitmap(base: int, data: bytes, service: int = 0x41) -> set[int]:
+    if len(data) < 6 or data[0] != service or data[1] != base:
         return set()
     found = set()
     for index, byte in enumerate(data[2:6]):
@@ -650,6 +864,7 @@ class Link:
         self.stop = threading.Event()
         self.facts = VehicleFacts()
         self.is_can = True
+        self.protocol_id = ""
         self._last_voltage = 0.0
         self._voltage_at = 0.0
         self.batch_ok = True
@@ -698,48 +913,121 @@ class Link:
             lines.append(cleaned)
         return lines
 
-    def initialize(self) -> VehicleFacts:
+    def initialize(self, prefer: str = "") -> VehicleFacts:
+        """Find the bus, then the PIDs this vehicle actually implements.
+
+        ``prefer`` is a protocol number to try first (a manual choice, or the
+        one that worked on this vehicle last time). An empty string starts
+        with automatic detection. A miss falls through the standard buses.
+        """
         with self.lock:
             if not self._probe():
                 raise ScanError(
                     "The cable did not answer. Try the other USB port, install its driver, "
                     "and close any other OBD program. Speeds 115200, 38400, and 9600 were tried."
                 )
-            for setup in ("ATE0", "ATL0", "ATS1", "ATH1", "ATCAF1", "ATAT1", "ATAL", "ATSP0"):
-                self.command(setup)
-            name = " ".join(self.command("STDI")) or "OBD adapter"
-            chip = " ".join(self.command("STI"))
+            # ATAL is intentionally not here. Allowing long messages makes an
+            # ELM327 mis-read SAE J1850 (the bus in a 2001 GM truck) and the
+            # search returns FB ERROR or NO DATA. CAN is unaffected, which is
+            # why a 2005 Audi still connected. Long messages are enabled only
+            # after a K-line protocol is known. ATAT2 waits a little longer
+            # than the default adaptive timing, which old GM modules need.
+            for setup in ("ATE0", "ATL0", "ATS1", "ATH1", "ATCAF1", "ATAT2", "ATNL"):
+                self._ok(setup)
+            name = _adapter_text(self._optional("STDI", 2)) or "OBD adapter"
+            chip = _adapter_text(self._optional("STI", 2))
+            adapter_name = f"{name}  ({chip})" if chip else name
             voltage = self._voltage_unlocked()
             if voltage is not None and voltage < 6:
                 raise ScanError(
                     "The cable is awake on USB, but the vehicle is not powering it "
                     f"({voltage:.1f} V). Plug into the diagnostic port and turn the key to ON."
                 )
-            presence = self.command("0100", timeout=25)
-            if _failed(presence) or not payloads(presence, True):
-                # Protocol is unknown until the search finishes; try both framings.
-                if not payloads(presence, False):
-                    raise ScanError(
-                        "No control module answered. Turn the key to ON, seat the connector, and try again."
-                    )
-            ident = "".join(self.command("ATDPN")).upper().replace(" ", "")
-            protocol_id = ident[-1:] if ident else "?"
+            attempts: list[str] = []
+            locked = self._search(prefer, attempts)
+            if not locked:
+                raise ScanError(_search_error(attempts))
+            protocol_id, described = self._read_protocol(locked)
+            self.protocol_id = protocol_id
             self.is_can = protocol_id in CAN
-            described = " ".join(self.command("ATDP")) or PROTOCOL_NAMES.get(protocol_id, protocol_id)
+            self.batch_ok = self.is_can
+            self._apply_protocol_quirks(protocol_id)
             supported = self._discover_unlocked()
+            info, info_supported = self._info_best_effort()
+            if prefer and protocol_id == prefer and attempts[:1] == [prefer]:
+                how = "selected"
+            elif attempts == ["0"]:
+                how = "auto"
+            else:
+                how = "fallback"
             facts = VehicleFacts(
+                vin=info["vin"],
+                calibration=info["calibration"],
+                cvn=info["cvn"],
+                module=info["module"],
                 protocol=described,
                 protocol_id=protocol_id,
                 voltage=voltage,
                 supported={f"{pid:02X}" for pid in supported},
-                adapter=f"{name}  ({chip})".strip(),
+                adapter=adapter_name,
+                info_supported=info_supported,
+                detected_how=how,
+                attempts=tuple(attempts),
             )
-            facts.vin = self._info_unlocked(0x02)
-            facts.calibration = self._info_unlocked(0x04)
-            facts.cvn = self._info_unlocked(0x06)
-            facts.module = self._info_unlocked(0x0A)
             self.facts = facts
             return facts
+
+    def _search(self, prefer: str, attempts: list[str]) -> str:
+        order: list[str] = []
+        if prefer in PROTOCOL_NAMES:
+            order.append(prefer)
+        order.append("0")
+        for protocol in FALLBACK_ORDER:
+            if protocol not in order:
+                order.append(protocol)
+        for protocol in order:
+            attempts.append(protocol)
+            if protocol != "0":
+                # Drop a half-open session before forcing the next bus.
+                self._ok("ATPC")
+            if self._probe_protocol(protocol, PROTOCOL_TIMEOUTS.get(protocol, 8.0)):
+                return protocol
+        return ""
+
+    def _probe_protocol(self, protocol: str, timeout: float) -> bool:
+        self._ok(f"ATSP{protocol}")
+        try:
+            lines = self.command("0100", timeout=timeout)
+        except ScanError:
+            self._recover_prompt()
+            return False
+        if _failed(lines) or _no_data(lines):
+            return False
+        is_can: Optional[bool] = None if protocol == "0" else protocol in CAN
+        return _has_pid00(interpret(lines, is_can))
+
+    def _read_protocol(self, locked: str) -> tuple[str, str]:
+        number = parse_protocol_number(" ".join(self._optional("ATDPN", 2)))
+        described = " ".join(self._optional("ATDP", 2)).strip()
+        if described in ("", "?", "OK"):
+            described = ""
+        if not number:
+            number = protocol_from_description(described)
+        if not number and locked not in ("", "0"):
+            number = locked
+        if not described:
+            described = PROTOCOL_NAMES.get(number, number or "Unknown")
+        return number, described
+
+    def _apply_protocol_quirks(self, protocol_id: str) -> None:
+        if protocol_id in KLINE:
+            self._ok("ATAL")
+        elif protocol_id in J1850:
+            self._ok("ATNL")
+            self._ok("ATAT2")
+        elif protocol_id in CAN:
+            self._ok("ATCAF1")
+            self._ok("ATCFC1")
 
     def _probe(self) -> bool:
         bauds = []
@@ -750,7 +1038,7 @@ class Link:
         for baud in bauds:
             try:
                 self.ser.baudrate = baud
-                lines = self.command("ATZ", timeout=2.2)
+                lines = self.command("ATZ", timeout=3.5)
             except (ScanError, serial.SerialException, OSError, ValueError):
                 continue
             blob = " ".join(lines).upper()
@@ -759,7 +1047,7 @@ class Link:
         return False
 
     def _voltage_unlocked(self) -> Optional[float]:
-        for line in self.command("ATRV", timeout=2):
+        for line in self._optional("ATRV", 2):
             cleaned = line.upper().replace("V", " ").strip()
             try:
                 return float(cleaned.split()[0])
@@ -781,8 +1069,11 @@ class Link:
     def _discover_unlocked(self) -> set[int]:
         found: set[int] = set()
         base = 0x00
+        timeout = 3.0 if self.is_can else 5.0
         while base <= 0xC0:
-            lines = self.command(f"01{base:02X}", timeout=4)
+            lines = self._optional(f"01{base:02X}", timeout)
+            if _failed(lines) or _no_data(lines):
+                break
             messages = _prefer(payloads(lines, self.is_can), 0x41)
             chunk: set[int] = set()
             for _ecu, data in messages:
@@ -795,22 +1086,52 @@ class Link:
             base += 0x20
         return {pid for pid in found if pid % 0x20 != 0}
 
-    def _info_unlocked(self, pid: int) -> str:
-        lines = self.command(f"09{pid:02X}", timeout=6)
+    def _info_best_effort(self) -> tuple[dict[str, str], bool]:
+        """Mode 09 is optional. A 2001 GM PCM answers NO DATA, and that is normal."""
+        info = {"vin": "", "calibration": "", "cvn": "", "module": ""}
+        lines = self._optional("0900", 3.0 if self.is_can else 5.0)
+        if not lines or _failed(lines) or _no_data(lines):
+            return info, False
         messages = _prefer(payloads(lines, self.is_can), 0x49)
+        supported: set[int] = set()
+        negative = False
         for _ecu, data in messages:
-            text = ascii_field(data, pid)
-            if text:
-                return text
-        return ""
+            if len(data) >= 3 and data[0] == 0x7F:
+                negative = True
+                continue
+            supported |= supported_from_bitmap(0x00, data, 0x49)
+        if negative and not supported:
+            return info, False
+        wanted = ((0x02, "vin"), (0x04, "calibration"), (0x06, "cvn"), (0x0A, "module"))
+        if supported:
+            wanted = tuple((pid, key) for pid, key in wanted if pid in supported)
+        elif not _has_positive(messages):
+            return info, False
+        else:
+            # The module answered, but not with a support bitmap. Ask for VIN only.
+            wanted = ((0x02, "vin"),)
+        for pid, key in wanted:
+            info[key] = self._info_one(pid)
+        return info, bool(supported) or any(info.values())
+
+    def _info_one(self, pid: int) -> str:
+        lines = self._optional(f"09{pid:02X}", 4.0 if self.is_can else 6.0)
+        if not lines or _failed(lines) or _no_data(lines):
+            return ""
+        messages = _prefer(payloads(lines, self.is_can), 0x49)
+        return join_info(messages, pid)
 
     def read_codes(self) -> dict:
         with self.lock:
-            mil_lines = self.command("0101", timeout=6)
+            slow = 6.0 if self.is_can else 8.0
+            mil_lines = self._optional("0101", slow)
             groups = {
-                "stored": self.command("03", timeout=8),
-                "pending": self.command("07", timeout=6),
-                "permanent": self.command("0A", timeout=6),
+                "stored": self._optional("03", slow),
+                "pending": self._optional("07", slow),
+                # Mode 0A (permanent DTCs) arrived with CAN-era rules. Asking a
+                # 2001 J1850 PCM for it only burns a timeout, and on some
+                # adapters the bus does not recover.
+                "permanent": self._optional("0A", 4.0) if self.is_can else [],
             }
         mil = {"on": False, "count": 0}
         for _ecu, data in _prefer(payloads(mil_lines, self.is_can), 0x41):
@@ -819,7 +1140,6 @@ class Link:
                 mil = {"on": parsed["mil"], "count": parsed["count"]}
                 break
         result = {"mil": mil, "stored": [], "pending": [], "permanent": []}
-        service = {"stored": 0x43, "pending": 0x47, "permanent": 0x4A}
         for name, lines in groups.items():
             hits = []
             seen = set()
@@ -835,8 +1155,13 @@ class Link:
 
     def read_readiness(self) -> list[MonitorRow]:
         with self.lock:
-            since = self.command("0101", timeout=6)
-            cycle = self.command("0141", timeout=6)
+            slow = 4.0 if self.is_can else 6.0
+            since = self._optional("0101", slow)
+            # PID 0x41 (this drive cycle) is not on early OBD-II modules.
+            if "41" in self.facts.supported:
+                cycle = self._optional("0141", slow)
+            else:
+                cycle = []
         rows: list[MonitorRow] = []
         for _ecu, data in _prefer(payloads(since, self.is_can), 0x41):
             if len(data) >= 6 and data[1] == 0x01:
@@ -856,7 +1181,7 @@ class Link:
             for pid in wanted:
                 if pid != "02" and pid not in self.facts.supported:
                     continue
-                lines = self.command(f"02{pid}00", timeout=4)
+                lines = self._optional(f"02{pid}00", 4.0 if self.is_can else 5.0)
                 for _ecu, data in _prefer(payloads(lines, self.is_can), 0x42):
                     if pid == "02":
                         code = decode_freeze_dtc(data) or code
@@ -875,7 +1200,7 @@ class Link:
         with self.lock:
             mids = self._mode06_ids_unlocked()
             for mid in mids:
-                lines = self.command(f"06{mid:02X}", timeout=6)
+                lines = self._optional(f"06{mid:02X}", 6)
                 for _ecu, data in _prefer(payloads(lines, self.is_can), 0x46):
                     for mid_id, tid, usid, value, minimum, maximum in parse_mode06(data):
                         value_text, min_text, max_text, result = judge_test(usid, value, minimum, maximum)
@@ -888,7 +1213,7 @@ class Link:
         found: set[int] = set()
         base = 0x00
         while base <= 0xE0:
-            lines = self.command(f"06{base:02X}", timeout=5)
+            lines = self._optional(f"06{base:02X}", 5)
             chunk: set[int] = set()
             for _ecu, data in _prefer(payloads(lines, self.is_can), 0x46):
                 chunk |= mode06_supported(data)
@@ -901,7 +1226,12 @@ class Link:
         return sorted(found)
 
     def _pid_payload(self, chunk: list[str], timeout: float) -> dict[str, bytes]:
-        lines = self.command("01" + "".join(chunk), timeout=timeout)
+        lines = self._optional("01" + "".join(chunk), timeout)
+        if len(chunk) == 1 and _pid_rejected(lines):
+            # 0x11 / 0x12 means this PID is not implemented. A busy or
+            # "response pending" reply (0x21 / 0x78) must not drop it.
+            self.facts.supported.discard(chunk[0])
+            return {}
         packed: dict[str, bytes] = {}
         for _ecu, data in _prefer(payloads(lines, self.is_can), 0x41):
             packed.update(parse_pid_stream(data))
@@ -909,16 +1239,24 @@ class Link:
 
     def poll(self, pids: list[str], system: str) -> list[Reading]:
         live = [pid for pid in pids if pid in self.facts.supported and pid in PID_BYTES]
-        timeout = 2.0 if self.is_can else 4.0
+        # One PID per request on J1850, ISO 9141, and KWP. A multi-PID request
+        # is a CAN habit; pre-CAN modules either ignore it or answer the first
+        # PID only, which used to look like success and drop the rest.
+        timeout = 2.5 if self.is_can else 3.0
         readings: list[Reading] = []
         with self.lock:
-            groups = [[pid] for pid in live] if not self.batch_ok else [live[i:i + 6] for i in range(0, len(live), 6)]
+            if self.is_can and self.batch_ok:
+                groups = [live[index:index + 6] for index in range(0, len(live), 6)]
+            else:
+                groups = [[pid] for pid in live]
             for chunk in groups:
+                if not chunk:
+                    continue
                 packed = self._pid_payload(chunk, timeout)
-                if len(chunk) > 1 and not packed:
+                missing = [pid for pid in chunk if pid not in packed]
+                if len(chunk) > 1 and missing:
                     self.batch_ok = False
-                    packed = {}
-                    for pid in chunk:
+                    for pid in missing:
                         packed.update(self._pid_payload([pid], timeout))
                 for pid in chunk:
                     if pid in packed:
@@ -942,6 +1280,7 @@ class Link:
 
     def live(self, pids, system, on_batch: Callable[[list[Reading]], None], on_error: Callable[[str], None], on_status: Optional[Callable[[str], None]] = None, period: Optional[Callable[[], float]] = None) -> None:
         self.stop.clear()
+        misses = 0
         while not self.stop.is_set():
             started = time.monotonic()
             current_pids = pids() if callable(pids) else pids
@@ -949,8 +1288,9 @@ class Link:
             try:
                 batch = self.poll(current_pids, current_system)
             except ScanError:
-                self._nudge()
-                if on_status and not self.stop.is_set():
+                misses += 1
+                self._after_miss(misses)
+                if on_status and misses >= 2 and not self.stop.is_set():
                     on_status("The car stopped answering. Leave the key ON. The engine can stay off. Still trying.")
                 self._pause(0.4)
                 continue
@@ -959,23 +1299,75 @@ class Link:
                 break
             if self.stop.is_set():
                 break
-            on_batch(batch)
-            if on_status and not any(reading.pid != "RV" for reading in batch):
-                on_status("The car is not answering. Turn the key to ON. Live data works with the engine off.")
+            engine = [reading for reading in batch if reading.pid != "RV"]
+            if engine:
+                if misses and on_status:
+                    on_status("")
+                misses = 0
+                on_batch(batch)
+            else:
+                misses += 1
+                self._after_miss(misses)
+                if misses >= 2:
+                    if on_status:
+                        on_status("The car is not answering. Turn the key to ON. Live data works with the engine off.")
+                    on_batch(batch)
             wait = sample_period(period() if period else 1.0)
             self._pause(wait - (time.monotonic() - started))
+
+    def _after_miss(self, misses: int) -> None:
+        if misses == 3 and self.protocol_id:
+            self._wake_bus()
+        else:
+            self._recover_locked()
+
+    def _wake_bus(self) -> bool:
+        """Re-select the protocol that already worked and ask for PID 00 again."""
+        with self.lock:
+            self._recover_prompt()
+            if self.protocol_id:
+                self._ok(f"ATSP{self.protocol_id}")
+            lines = self._optional("0100", 4.0 if self.is_can else 6.0)
+            return _has_pid00(interpret(lines, self.is_can))
+
+    def _recover_locked(self) -> None:
+        with self.lock:
+            self._recover_prompt()
 
     def _pause(self, seconds: float) -> None:
         deadline = time.monotonic() + max(0.0, seconds)
         while not self.stop.is_set() and time.monotonic() < deadline:
             time.sleep(min(0.05, deadline - time.monotonic()))
 
-    def _nudge(self) -> None:
+    def _ok(self, cmd: str) -> None:
+        """Send a setup command. A '?' from an older chip is not fatal."""
+        self._optional(cmd, 2.0)
+
+    def _optional(self, cmd: str, timeout: float) -> list[str]:
+        """A missed reply is an empty result, not a dropped connection."""
         try:
-            with self.lock:
-                if self.ser is not None:
-                    self.ser.reset_input_buffer()
-                    self.ser.write(b"\r")
+            return self.command(cmd, timeout=timeout)
+        except ScanError:
+            self._recover_prompt()
+            return []
+
+    def _recover_prompt(self) -> None:
+        """Caller holds ``self.lock``. Get the adapter back to a prompt."""
+        if self.ser is None:
+            return
+        try:
+            self.ser.write(b"\r")
+            deadline = time.time() + 1.2
+            buffer = bytearray()
+            while time.time() < deadline:
+                chunk = self.ser.read(self.ser.in_waiting or 1)
+                if chunk:
+                    buffer += chunk
+                    if b">" in buffer:
+                        break
+                else:
+                    time.sleep(0.02)
+            self.ser.reset_input_buffer()
         except (serial.SerialException, OSError):
             pass
 
@@ -992,6 +1384,103 @@ def sample_period(hz) -> float:
     return 1.0 / rate
 
 
+_FAIL_MARKERS = (
+    "UNABLE TO CONNECT",
+    "BUS ERROR",
+    "BUS INIT: ERROR",
+    "FB ERROR",
+    "CAN ERROR",
+    "DATA ERROR",
+    "LV RESET",
+)
+
+
 def _failed(lines: list[str]) -> bool:
     blob = " ".join(lines).upper()
-    return "UNABLE TO CONNECT" in blob or "BUS ERROR" in blob or "CAN ERROR" in blob
+    return any(marker in blob for marker in _FAIL_MARKERS)
+
+
+def _no_data(lines: list[str]) -> bool:
+    blob = " ".join(lines).upper()
+    if "NO DATA" not in blob:
+        return False
+    return not _has_positive(interpret(lines))
+
+
+def _pid_rejected(lines: list[str]) -> bool:
+    """True when the module says this mode-01 PID is not supported."""
+    for _ecu, data in interpret(lines):
+        if len(data) >= 3 and data[0] == 0x7F and data[1] == 0x01 and data[2] in (0x11, 0x12):
+            return True
+    return False
+
+
+def _has_pid00(messages: list[tuple[str, bytes]]) -> bool:
+    return any(len(data) >= 6 and data[0] == 0x41 and data[1] == 0x00 for _ecu, data in messages)
+
+
+def _has_positive(messages: list[tuple[str, bytes]]) -> bool:
+    return any(data and data[0] in (0x41, 0x42, 0x43, 0x46, 0x47, 0x49, 0x4A) for _ecu, data in messages)
+
+
+def parse_protocol_number(text: str) -> str:
+    """ATDPN is '6' or, in automatic mode, 'A6'. Descriptions are ignored."""
+    compact = "".join(ch for ch in text.upper() if ch.isalnum())
+    if len(compact) >= 2 and compact[0] == "A" and compact[1] in PROTOCOL_NAMES:
+        return compact[1]
+    if len(compact) == 1 and compact in PROTOCOL_NAMES:
+        return compact
+    return ""
+
+
+def protocol_from_description(text: str) -> str:
+    upper = text.upper()
+    if "J1850" in upper and "PWM" in upper:
+        return "1"
+    if "J1850" in upper and "VPW" in upper:
+        return "2"
+    if "9141" in upper:
+        return "3"
+    if "14230" in upper or "KWP" in upper:
+        return "5" if "FAST" in upper else "4"
+    if "15765" in upper or "CAN" in upper:
+        if "29" in upper and "250" in upper:
+            return "9"
+        if "11" in upper and "250" in upper:
+            return "8"
+        if "29" in upper:
+            return "7"
+        return "6"
+    if "J1939" in upper:
+        return "A"
+    return ""
+
+
+def _adapter_text(lines: list[str]) -> str:
+    kept = [line.strip() for line in lines if line.strip() not in ("", "?", "OK")]
+    return " ".join(kept).strip()
+
+
+def protocol_name(protocol_id: str) -> str:
+    if protocol_id in ("", "0"):
+        return "Automatic"
+    return PROTOCOL_NAMES.get(protocol_id, protocol_id)
+
+
+def protocol_label(protocol_id: str) -> str:
+    for code, label in PROTOCOL_OPTIONS:
+        if code == (protocol_id or ""):
+            return label
+    return protocol_name(protocol_id)
+
+
+def _search_error(attempts: list[str]) -> str:
+    tried = ", ".join(protocol_name(item) for item in attempts) or "automatic"
+    return (
+        "No control module answered. Turn the key to ON (the engine can stay off) "
+        "and seat the connector firmly.\n\n"
+        f"Protocols tried: {tried}.\n\n"
+        "A 2001 GM truck such as a Sonoma uses SAE J1850 VPW. "
+        "A 2005 Audi A4 2.0T uses CAN 11-bit 500k. "
+        "Choose the protocol next to Connect if auto-detect does not find the vehicle."
+    )

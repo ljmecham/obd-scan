@@ -95,6 +95,21 @@ def self_test() -> None:
 
     iso = payloads(["48 6B 10 43 01 71 00 00 00 00"], False)
     assert decode_codes(iso[0][1], False) == ["P0171"], iso
+
+    # J1850 VPW (2001 GM): 3-byte header, tester address 0x6B, then the service.
+    vpw = payloads(["48 6B 10 41 00 BE 3E A8 13"], False)
+    assert vpw[0][0] == "10" and vpw[0][1][:2] == bytes([0x41, 0x00]), vpw
+    # J1850 PWM uses priority 0x41, which must not be read as the service byte.
+    pwm = payloads(["41 6B 10 41 00 BE 1F B8 11"], False)
+    assert pwm[0][1][:2] == bytes([0x41, 0x00]), pwm
+    assert payloads(["41 6B 10 41 00 BE 1F B8 11"], True) == []
+    # KWP with a separate length byte, and 29-bit CAN with spaces (CAF on and off).
+    kwp = payloads(["80 F1 10 05 41 00 BE 1F B8"], False)
+    assert kwp[0][1] == bytes([0x41, 0x00, 0xBE, 0x1F, 0xB8]), kwp
+    can29 = payloads(["18 DA F1 10 06 41 00 BF BE B9 93"], True)
+    assert can29[0][1] == bytes([0x41, 0x00, 0xBF, 0xBE, 0xB9, 0x93]), can29
+    can29_caf = payloads(["18 DA F1 10 41 00 BF BE B9 93"], True)
+    assert can29_caf[0][1] == bytes([0x41, 0x00, 0xBF, 0xBE, 0xB9, 0x93]), can29_caf
     _log_test()
     _chart_test()
     from obd.link import sample_period

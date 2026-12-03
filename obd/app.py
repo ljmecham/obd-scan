@@ -13,7 +13,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from obd import garage, link
 from obd.chart import ChartPage
 from obd.dtcs import explain
-from obd.link import PIDS, Reading, ScanError
+from obd.link import PIDS, PROTOCOL_OPTIONS, Reading, ScanError, protocol_label, protocol_name
 from obd.logbook import DriveLog
 from obd.paths import logs_dir
 
@@ -174,11 +174,19 @@ class App:
         bar = tk.Frame(main, bg=BG)
         bar.pack(fill="x", padx=16, pady=(14, 6))
         self.port = tk.StringVar(value=self.data.get("port", "COM3"))
-        self.port_box = ttk.Combobox(bar, textvariable=self.port, width=42, state="readonly")
+        self.port_box = ttk.Combobox(bar, textvariable=self.port, width=36, state="readonly")
         self.port_box.pack(side="left")
         self._button(bar, "Refresh", self.refresh_ports).pack(side="left", padx=8)
+        tk.Label(bar, text="Protocol", bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(side="left", padx=(8, 4))
+        self.protocol = tk.StringVar(value=protocol_label(self._selected().get("protocol", "")))
+        self.protocol_box = ttk.Combobox(
+            bar, textvariable=self.protocol, width=22, state="readonly",
+            values=[label for _code, label in PROTOCOL_OPTIONS],
+        )
+        self.protocol_box.pack(side="left")
+        self.protocol_box.bind("<<ComboboxSelected>>", self._save_protocol)
         self.connect_button = self._button(bar, "Connect", self.connect)
-        self.connect_button.pack(side="left")
+        self.connect_button.pack(side="left", padx=(8, 0))
         self._button(bar, "Disconnect", self.disconnect).pack(side="left", padx=8)
 
         self.alert = tk.Label(main, text="", bg=BG, fg=BAD, font=("Segoe UI", 14, "bold"), anchor="w")
@@ -349,6 +357,7 @@ class App:
         self.vehicle_list.selection_set(active_index)
         self.vehicle_list.activate(active_index)
         self._load_notes()
+        self._load_protocol()
 
     def _selected(self) -> dict:
         return garage.active(self.data)
@@ -361,6 +370,7 @@ class App:
         self.data["active"] = self.data["vehicles"][selection[0]]["id"]
         garage.save(self.data)
         self._load_notes()
+        self._load_protocol()
         self._rebuild_gauges()
 
     def _load_notes(self) -> None:
@@ -412,20 +422,45 @@ class App:
         self.data["port"] = label
         garage.save(self.data)
         self.connect_button.configure(state="disabled")
-        self.status.configure(text="Waking the adapter and searching for the vehicle...")
-        threading.Thread(target=self._connect_worker, args=(port,), daemon=True).start()
+        self.status.configure(text="Searching for the vehicle. Older cars can take a little longer...")
+        prefer = self._preferred_protocol()
+        system = self.units.get()
+        threading.Thread(target=self._connect_worker, args=(port, prefer, system), daemon=True).start()
 
-    def _connect_worker(self, port: str) -> None:
+    def _preferred_protocol(self) -> str:
+        vehicle = self._selected()
+        return vehicle.get("protocol") or vehicle.get("detected_protocol") or ""
+
+    def _load_protocol(self) -> None:
+        if not hasattr(self, "protocol"):
+            return
+        self.protocol.set(protocol_label(self._selected().get("protocol", "")))
+
+    def _save_protocol(self, _event=None) -> None:
+        label = self.protocol.get()
+        code = next((item for item, name in PROTOCOL_OPTIONS if name == label), "")
+        self._selected()["protocol"] = code
+        garage.save(self.data)
+
+    def _connect_worker(self, port: str, prefer: str, system: str) -> None:
         try:
             self.link.open(port)
-            facts = self.link.initialize()
+            facts = self.link.initialize(prefer)
             self.events.put(("facts", facts))
-            codes = self.link.read_codes()
-            self.events.put(("codes", codes))
-            ready = self.link.read_readiness()
-            self.events.put(("ready", ready))
-            code, readings = self.link.read_freeze(self.units.get())
-            self.events.put(("freeze", (code, readings)))
+            # Codes, readiness, and the freeze frame are useful, but a 2001
+            # PCM can reject the newer requests. Live data still starts.
+            try:
+                self.events.put(("codes", self.link.read_codes()))
+            except ScanError as exc:
+                self.events.put(("status", f"Connected. Trouble codes were not read. {exc}"))
+            try:
+                self.events.put(("ready", self.link.read_readiness()))
+            except ScanError:
+                pass
+            try:
+                self.events.put(("freeze", self.link.read_freeze(system)))
+            except ScanError:
+                pass
             self.events.put(("connected", port))
             self._start_live()
         except ScanError as exc:
@@ -665,15 +700,34 @@ class App:
 
     def _show_facts(self, facts) -> None:
         vehicle = self._selected()
+        if facts.protocol_id:
+            vehicle["detected_protocol"] = facts.protocol_id
         if facts.vin and vehicle.get("vin") in ("", facts.vin):
             vehicle["vin"] = facts.vin
-            garage.save(self.data)
+        garage.save(self.data)
         year = garage.model_year(facts.vin)
+        chosen = vehicle.get("protocol") or ""
+        if chosen and chosen == facts.protocol_id:
+            how = "chosen in the protocol list"
+        elif chosen and chosen != facts.protocol_id:
+            how = "the chosen protocol did not answer; found by trying the others"
+        elif facts.detected_how == "auto":
+            how = "auto-detected"
+        elif facts.detected_how == "selected":
+            how = "opened on the protocol that worked last time"
+        else:
+            how = "found by trying each standard protocol"
+        if facts.vin:
+            vin_line = facts.vin
+        elif facts.info_supported:
+            vin_line = "not reported"
+        else:
+            vin_line = "not supported by this vehicle"
         lines = [
             f"Adapter     {facts.adapter}",
-            f"Protocol    {facts.protocol}",
+            f"Protocol    {facts.protocol}  ({how})",
             f"Voltage     {facts.voltage:.1f} V" if facts.voltage is not None else "Voltage     not reported",
-            f"VIN         {facts.vin or 'not reported'}",
+            f"VIN         {vin_line}",
             f"Model year  {year or 'not in the VIN'}",
             f"Calibration {facts.calibration or 'not reported'}",
             f"CVN         {facts.cvn or 'not reported'}",
@@ -681,10 +735,16 @@ class App:
             "",
             f"This vehicle reports {len(facts.supported)} standard live-data items.",
             "Gauges only appear for items it actually supports.",
+            "Unsupported items (VIN on many pre-2004 trucks, fuel rail pressure, and others) are skipped.",
+        ]
+        if len(facts.attempts) > 1:
+            tried = ", ".join(protocol_name(item) for item in facts.attempts)
+            lines.extend(["", f"Search tried: {tried}."])
+        lines.extend([
             "",
             "Actuator commands are not in this tool. Those are different for every make",
             "and can change how the car runs.",
-        ]
+        ])
         if facts.vin and vehicle.get("vin") not in ("", facts.vin):
             lines.insert(0, f"This VIN does not match {vehicle['name']} ({vehicle.get('vin')}). Add a garage entry for it.")
         self._set_text(self.vehicle_text, "\n".join(lines))
@@ -776,9 +836,15 @@ class App:
         chosen = self._selected().get("dashboard") or garage.DEFAULT_DASH
         visible = [pid for pid in chosen if pid == "RV" or (pid in supported and pid in PIDS)]
         if not visible:
+            if self.connected and not supported:
+                note = "This vehicle did not report any standard live-data items."
+            elif self.connected:
+                note = "None of the selected gauges are supported by this vehicle."
+            else:
+                note = "Connect to a vehicle to see the gauges it supports."
             tk.Label(
                 self.gauge_host,
-                text="Connect to a vehicle to see the gauges it supports.",
+                text=note,
                 bg=BG, fg=MUTED, font=("Segoe UI", 12),
             ).pack(anchor="w", pady=20)
             return
