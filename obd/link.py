@@ -1532,14 +1532,18 @@ class Link:
             lines.append(cleaned)
         return lines
 
-    def initialize(self, prefer: str = "") -> VehicleFacts:
+    def initialize(self, prefer: str = "", on_status: Optional[Callable[[str], None]] = None) -> VehicleFacts:
         """Find the bus, then the PIDs this vehicle actually implements.
 
         ``prefer`` is a protocol number to try first (a manual choice, or the
         one that worked on this vehicle last time). An empty string starts
         with automatic detection. A miss falls through the standard buses.
+
+        ``on_status`` receives short progress lines such as
+        ``Trying SAE J1850 VPW...``. It must not call back into the link.
         """
         with self.lock:
+            self._report_status(on_status, "Waking the adapter...")
             if not self._probe():
                 raise ScanError(
                     "The cable did not answer. Try the other USB port, install its driver, "
@@ -1563,7 +1567,7 @@ class Link:
                     f"({voltage:.1f} V). Plug into the diagnostic port and turn the key to ON."
                 )
             attempts: list[str] = []
-            locked = self._search(prefer, attempts)
+            locked = self._search(prefer, attempts, on_status)
             if not locked:
                 raise ScanError(_search_error(attempts))
             protocol_id, described = self._read_protocol(locked)
@@ -1571,6 +1575,7 @@ class Link:
             self.is_can = protocol_id in CAN
             self.batch_ok = self.is_can
             self._apply_protocol_quirks(protocol_id)
+            self._report_status(on_status, "Reading the sensors this vehicle supports...")
             supported = self._discover_unlocked()
             info, info_supported = self._info_best_effort()
             if prefer and protocol_id == prefer and attempts[:1] == [prefer]:
@@ -1596,7 +1601,7 @@ class Link:
             self.facts = facts
             return facts
 
-    def _search(self, prefer: str, attempts: list[str]) -> str:
+    def _search(self, prefer: str, attempts: list[str], on_status: Optional[Callable[[str], None]] = None) -> str:
         order: list[str] = []
         if prefer in PROTOCOL_NAMES:
             order.append(prefer)
@@ -1606,6 +1611,7 @@ class Link:
                 order.append(protocol)
         for protocol in order:
             attempts.append(protocol)
+            self._report_status(on_status, f"Trying {protocol_name(protocol)}...")
             if protocol != "0":
                 # Drop a half-open session before forcing the next bus.
                 self._ok("ATPC")
@@ -1799,18 +1805,25 @@ class Link:
         return rows
 
     def read_freeze(self, system: str) -> tuple[Optional[str], list[Reading]]:
-        wanted = ["02", "04", "05", "06", "07", "0B", "0C", "0D", "0E", "0F", "11", "2F", "33"]
-        code = None
+        """Read the freeze frame. Returns at once when 020200 has no DTC.
+
+        A module with nothing stored answers that request with NO DATA, an
+        empty buffer, or DTC 0000. Walking the other Mode 02 PIDs then waits
+        out a timeout for each one (about a minute on a 2001 VPW bus).
+        """
+        wanted = ["04", "05", "06", "07", "0B", "0C", "0D", "0E", "0F", "11", "2F", "33"]
         readings: list[Reading] = []
+        timeout = 4.0 if self.is_can else 5.0
         with self.lock:
+            code = self._freeze_dtc(self._optional("020200", timeout))
+            if not code:
+                return None, []
+            supported = self.facts.supported or set()
             for pid in wanted:
-                if pid != "02" and pid not in self.facts.supported:
+                if pid not in supported:
                     continue
-                lines = self._optional(f"02{pid}00", 4.0 if self.is_can else 5.0)
+                lines = self._optional(f"02{pid}00", timeout)
                 for _ecu, data in _prefer(payloads(lines, self.is_can), 0x42):
-                    if pid == "02":
-                        code = decode_freeze_dtc(data) or code
-                        continue
                     if len(data) >= 4 and data[0] == 0x42 and data[1] == int(pid, 16):
                         # 42 pid frame [data...]
                         raw = data[3:]
@@ -1819,6 +1832,18 @@ class Link:
                             readings.append(made)
                     break
         return code, readings
+
+    def _freeze_dtc(self, lines: list[str]) -> Optional[str]:
+        """DTC stored with the freeze frame, or None when there is no snapshot."""
+        if not lines or _failed(lines) or _no_data(lines):
+            return None
+        compact = "".join(" ".join(lines).upper().split())
+        if compact in ("", "0000", "000000"):
+            return None
+        found = None
+        for _ecu, data in _prefer(payloads(lines, self.is_can), 0x42):
+            found = decode_freeze_dtc(data) or found
+        return found
 
     def read_monitors(self) -> list[TestRow]:
         rows: list[TestRow] = []
@@ -2139,6 +2164,14 @@ class Link:
         deadline = time.monotonic() + max(0.0, seconds)
         while not self.stop.is_set() and time.monotonic() < deadline:
             time.sleep(min(0.05, deadline - time.monotonic()))
+
+    def _report_status(self, on_status: Optional[Callable[[str], None]], message: str) -> None:
+        if on_status is None:
+            return
+        try:
+            on_status(message)
+        except Exception:
+            return
 
     def _ok(self, cmd: str) -> None:
         """Send a setup command. A '?' from an older chip is not fatal."""

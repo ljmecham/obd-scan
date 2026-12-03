@@ -120,10 +120,11 @@ def delete_entry(entry_id: str, path: Optional[str] = None) -> bool:
 
 
 def for_vehicle(entries: list[dict], vehicle_id: str = "", vehicle_name: str = "") -> list[dict]:
+    rows = [entry for entry in (entries or []) if isinstance(entry, dict)]
     if not vehicle_id and not vehicle_name:
-        return list(entries)
+        return rows
     found = []
-    for entry in entries:
+    for entry in rows:
         if vehicle_id and entry.get("vehicle_id") == vehicle_id:
             found.append(entry)
         elif vehicle_name and entry.get("vehicle_name") == vehicle_name:
@@ -181,7 +182,7 @@ def build_timeline(history: list[dict], repairs: list[dict], vehicle_id: str = "
     """Chronological scans, clears, and repairs for one vehicle."""
     items = [_scan_item(entry) for entry in for_vehicle(history, vehicle_id, vehicle_name)]
     items.extend(_repair_item(entry) for entry in for_vehicle(repairs, vehicle_id, vehicle_name))
-    items.sort(key=lambda item: (item.get("timestamp") or "", 1 if item["kind"] == "repair" else 0, item.get("id") or ""))
+    items.sort(key=lambda item: (item.get("timestamp") or "", 1 if item.get("kind") == "repair" else 0, str(item.get("id") or "")))
     return annotate_repairs(items)
 
 

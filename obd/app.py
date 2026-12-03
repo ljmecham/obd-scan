@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import threading
@@ -29,6 +30,7 @@ from obd.link import (
 )
 from obd.guided import GuidedTests
 from obd.history import (
+    append_entry,
     attach_freeze,
     code_counts,
     filter_entries,
@@ -151,6 +153,56 @@ def _split_value(text: str) -> tuple[str, str]:
     if len(parts) <= 1:
         return text or "--", ""
     return parts[0], " ".join(parts[1:])
+
+
+def _coerce_hits(value) -> list:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        return []
+    return list(value)
+
+
+def _normalize_report(report) -> dict:
+    """Code report with the keys the screen expects, even when a field is missing."""
+    if not isinstance(report, dict):
+        report = {}
+    mil = report.get("mil") or {}
+    if not isinstance(mil, dict):
+        mil = {"on": bool(getattr(mil, "on", False)), "count": getattr(mil, "count", 0) or 0}
+    try:
+        count = int(mil.get("count") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    return {
+        "mil": {"on": bool(mil.get("on")), "count": count},
+        "stored": _coerce_hits(report.get("stored")),
+        "pending": _coerce_hits(report.get("pending")),
+        "permanent": _coerce_hits(report.get("permanent")),
+    }
+
+
+def _freeze_is_possible(codes) -> bool:
+    """Mode 02 has a snapshot only when a code is stored or the MIL is on.
+
+    ``None`` means the code read failed, so the caller should still ask. Mode 02
+    itself returns immediately when the module has no freeze DTC.
+    """
+    if not isinstance(codes, dict):
+        return True
+    report = _normalize_report(codes)
+    return bool(report["stored"]) or bool(report["mil"]["on"])
+
+
+def _tree_iid(raw) -> str:
+    """Treeview ids cannot contain whitespace. Empty and duplicate ids get a suffix later."""
+    text = str(raw or "").strip()
+    cleaned = []
+    for ch in text:
+        if ch.isalnum() or ch in "-_":
+            cleaned.append(ch)
+        else:
+            cleaned.append("-")
+    token = "".join(cleaned).strip("-")
+    return token or "row"
 
 
 class App:
@@ -546,7 +598,8 @@ class App:
 
     def _button(self, parent: tk.Widget, text: str, command, role: str = "secondary") -> tk.Button:
         colors = {
-            "primary": (ACCENT, "#0e141b", "#8cbcff"),
+            # Dark slate on the bright accent. White on this blue washes out.
+            "primary": (ACCENT, "#0b1220", "#5b92ea"),
             "secondary": (RAISED, TEXT, "#34506f"),
             "danger": ("#6e2c32", TEXT, "#8a3a42"),
             "success": ("#1d6b45", TEXT, "#2e8b5a"),
@@ -554,8 +607,8 @@ class App:
         bg, fg, active = colors.get(role, colors["secondary"])
         return tk.Button(
             parent, text=text, command=command, bg=bg, fg=fg, activebackground=active,
-            activeforeground=fg, bd=0, padx=12, pady=6, font=(FONT, 10),
-            highlightthickness=0, cursor="hand2",
+            activeforeground=fg, disabledforeground=fg, bd=0, padx=12, pady=6,
+            font=(FONT, 10), highlightthickness=0, cursor="hand2",
         )
 
     def show_tab(self, name: str) -> None:
@@ -727,7 +780,10 @@ class App:
                 port = found[0]["device"]
                 self.events.put(("status", f"Using {found[0]['label']} ({found[0]['identity']})."))
             self.link.open(port)
-            facts = self.link.initialize(prefer)
+            facts = self.link.initialize(
+                prefer,
+                on_status=lambda message: self.events.put(("status", message)),
+            )
             _vehicle, note = garage.adopt_vehicle(self.data, facts.vin, facts.protocol_id, facts.supported)
             self._identity_note = note
             # A VIN or fingerprint that belongs to another saved car must not
@@ -744,22 +800,27 @@ class App:
             elif note == "fingerprint-mismatch":
                 self.events.put(("status", "This bus does not match the selected vehicle. Its saved settings were left alone."))
             self.events.put(("facts", facts))
-            # Codes, readiness, and the freeze frame are useful, but a 2001
-            # PCM can reject the newer requests. Live data still starts.
+            # Gauges and recording start as soon as the bus is up. Mode 03,
+            # Mode 01 PID 01, and Mode 02 must not hold the screen on Connecting.
+            self.events.put(("connected", port))
+            self._start_live()
+            codes = None
             try:
-                self.events.put(("codes", self.link.read_codes()))
+                codes = self.link.read_codes()
+                self.events.put(("codes", codes))
             except ScanError as exc:
                 self.events.put(("status", f"Connected. Trouble codes were not read. {exc}"))
             try:
                 self.events.put(("ready", self.link.read_readiness()))
             except ScanError:
                 pass
-            try:
-                self.events.put(("freeze", self.link.read_freeze(system)))
-            except ScanError:
-                pass
-            self.events.put(("connected", port))
-            self._start_live()
+            # No stored code and the MIL is off: a 2001 PCM has no freeze frame.
+            # read_freeze() also returns immediately when 020200 is empty.
+            if _freeze_is_possible(codes):
+                try:
+                    self.events.put(("freeze", self.link.read_freeze(system)))
+                except ScanError:
+                    pass
         except ScanError as exc:
             self.link.close()
             self.events.put(("connect-error", str(exc)))
@@ -807,15 +868,17 @@ class App:
 
     def _codes_worker(self) -> None:
         try:
-            self.events.put(("codes", self.link.read_codes()))
+            codes = self.link.read_codes()
+            self.events.put(("codes", codes))
             try:
                 self.events.put(("ready", self.link.read_readiness()))
             except ScanError:
                 pass
-            try:
-                self.events.put(("freeze", self.link.read_freeze(self.unit_name)))
-            except ScanError:
-                pass
+            if _freeze_is_possible(codes):
+                try:
+                    self.events.put(("freeze", self.link.read_freeze(self.unit_name)))
+                except ScanError:
+                    pass
         except ScanError as exc:
             self.events.put(("error", str(exc)))
 
@@ -856,10 +919,13 @@ class App:
         def run() -> None:
             try:
                 codes = self.link.read_codes()
-                try:
-                    freeze_code, freeze = self.link.read_freeze(system)
-                except ScanError:
-                    freeze_code, freeze = previous_freeze
+                if _freeze_is_possible(codes):
+                    try:
+                        freeze_code, freeze = self.link.read_freeze(system)
+                    except ScanError:
+                        freeze_code, freeze = previous_freeze
+                else:
+                    freeze_code, freeze = (None, [])
                 before = make_entry(
                     event="pre-clear", vehicle=vehicle, vin=vehicle.get("vin") or self.link.facts.vin,
                     protocol=protocol, codes=codes, freeze_code=freeze_code or "", freeze=freeze, latest=latest,
@@ -1061,84 +1127,138 @@ class App:
         try:
             while True:
                 kind, payload = self.events.get_nowait()
-                if kind == "facts":
-                    self._show_facts(payload)
-                elif kind == "codes":
-                    self.codes = payload
-                    self._show_codes(payload)
-                elif kind == "ready":
-                    self._show_ready(payload)
-                elif kind == "freeze":
-                    self._show_freeze(*payload)
-                    self._remember_freeze(*payload)
-                elif kind == "history":
-                    self._refresh_history()
-                    self._refresh_journal()
-                elif kind == "connected":
-                    self.connected = True
-                    self.connect_button.configure(state="normal")
-                    self._rebuild_gauges()
-                    self.refresh_vehicles()
-                    extra = getattr(self, "channel_summary", "")
-                    text = f"Connected on {payload}. Live data is running."
-                    if extra:
-                        text = f"{text} {extra}"
-                    self.status.configure(text=text)
-                    protocol = self.link.facts.protocol or ""
-                    self._set_pill("connected", protocol)
-                elif kind == "ports":
-                    self._apply_ports(*payload)
-                elif kind == "garage-switch":
-                    self.refresh_vehicles()
-                    self.status.configure(text=f"Switched to saved vehicle {payload}.")
-                elif kind == "speed":
-                    self._show_speed(payload)
-                elif kind == "resume-live":
-                    self.speed_button.configure(state="normal")
-                    if self.connected:
-                        self._start_live()
-                elif kind == "probed":
-                    self._selected()["custom_pids"] = list(payload)
-                    self.link.custom_specs = enabled_specs(self._selected(), self.packs)
-                    activate(self.link.custom_specs)
-                    garage.save(self.data)
-                    self._rebuild_gauges()
-                    shown = ", ".join(payload) if payload else "none"
-                    self.status.configure(text=f"Custom PIDs that answered: {shown}")
-                elif kind == "live":
-                    self._apply_live(payload, record=False)
-                elif kind == "sample":
-                    self._apply_live(payload, record=True)
-                elif kind == "wait":
-                    self.engine_note.configure(text=payload)
-                    self._mark_stale()
-                elif kind == "monitors":
-                    self._show_monitors(payload)
-                    if payload:
-                        self.status.configure(text=f"{len(payload)} standard on-board test results.")
-                    else:
-                        self.status.configure(text="No standard on-board tests to judge. Readiness is the list to use.")
-                elif kind == "status":
-                    self.status.configure(text=payload)
-                elif kind == "link-lost":
-                    self.status.configure(text=payload)
-                    recording = self.drive is not None
-                    self.connected = False
-                    if recording and self.sound_var.get():
-                        self.chime.notify("dropout")
-                elif kind == "connect-error":
-                    self.connected = False
-                    self.connect_button.configure(state="normal")
-                    self._set_pill("disconnected")
-                    self.status.configure(text="Not connected.")
-                    self.alert.configure(text="")
-                    messagebox.showwarning("OBD", payload)
-                elif kind == "error":
-                    self.status.configure(text=payload)
-                    messagebox.showwarning("OBD", payload)
+                try:
+                    self._on_event(kind, payload)
+                except Exception as exc:
+                    self._note_event_error(exc)
         except queue.Empty:
             pass
-        self.root.after(100, self._drain)
+        finally:
+            # A handler error must not kill the Tk loop. The next tick still runs.
+            try:
+                self.root.after(100, self._drain)
+            except tk.TclError:
+                return
+
+    def _note_event_error(self, exc: Exception) -> None:
+        logging.getLogger("obd.app").exception("Event handler failed")
+        try:
+            self.status.configure(text=f"Screen update failed. {exc}")
+        except tk.TclError:
+            pass
+
+    def _on_event(self, kind, payload) -> None:
+        if kind == "facts":
+            self._show_facts(payload)
+        elif kind == "codes":
+            self.codes = payload
+            self._show_codes(payload)
+        elif kind == "ready":
+            self._show_ready(payload)
+        elif kind == "freeze":
+            self._show_freeze(*payload)
+            self._remember_freeze(*payload)
+        elif kind == "history":
+            self._refresh_history()
+            self._refresh_journal()
+        elif kind == "connected":
+            self.connected = True
+            self.connect_button.configure(state="normal")
+            protocol = self.link.facts.protocol or ""
+            self._set_pill("connected", protocol)
+            extra = getattr(self, "channel_summary", "")
+            text = f"Connected on {payload}. Live data is running."
+            if extra:
+                text = f"{text} {extra}"
+            self.status.configure(text=text)
+            self._rebuild_gauges()
+            self.refresh_vehicles()
+        elif kind == "ports":
+            self._apply_ports(*payload)
+        elif kind == "garage-switch":
+            self.refresh_vehicles()
+            self.status.configure(text=f"Switched to saved vehicle {payload}.")
+        elif kind == "speed":
+            self._show_speed(payload)
+        elif kind == "resume-live":
+            self.speed_button.configure(state="normal")
+            if self.connected:
+                self._start_live()
+        elif kind == "probed":
+            self._selected()["custom_pids"] = list(payload)
+            self.link.custom_specs = enabled_specs(self._selected(), self.packs)
+            activate(self.link.custom_specs)
+            garage.save(self.data)
+            self._rebuild_gauges()
+            shown = ", ".join(payload) if payload else "none"
+            self.status.configure(text=f"Custom PIDs that answered: {shown}")
+        elif kind == "live":
+            self._apply_live(payload, record=False)
+        elif kind == "sample":
+            self._apply_live(payload, record=True)
+        elif kind == "wait":
+            self.engine_note.configure(text=payload)
+            self._mark_stale()
+        elif kind == "monitors":
+            self._show_monitors(payload)
+            if payload:
+                self.status.configure(text=f"{len(payload)} standard on-board test results.")
+            else:
+                self.status.configure(text="No standard on-board tests to judge. Readiness is the list to use.")
+        elif kind == "status":
+            self.status.configure(text=payload)
+        elif kind == "link-lost":
+            self.status.configure(text=payload)
+            recording = self.drive is not None
+            self.connected = False
+            if recording and self.sound_var.get():
+                self.chime.notify("dropout")
+        elif kind == "connect-error":
+            self.connected = False
+            self.connect_button.configure(state="normal")
+            self._set_pill("disconnected")
+            self.status.configure(text="Not connected.")
+            self.alert.configure(text="")
+            messagebox.showwarning("OBD", payload)
+        elif kind == "error":
+            self.status.configure(text=payload)
+            messagebox.showwarning("OBD", payload)
+
+    def _clear_tree(self, tree) -> None:
+        try:
+            children = tree.get_children("")
+        except tk.TclError:
+            return
+        for child in children:
+            try:
+                tree.delete(child)
+            except tk.TclError:
+                continue
+
+    def _insert_row(self, tree, values, tags=(), iid: str = "") -> str:
+        """Insert one row. A repeated id gets a suffix instead of raising TclError."""
+        safe = tuple("" if value is None else value for value in values)
+        try:
+            existing = set(tree.get_children(""))
+        except tk.TclError:
+            existing = set()
+        base = _tree_iid(iid)
+        candidate = base
+        number = 2
+        while candidate in existing:
+            candidate = f"{base}-{number}"
+            number += 1
+        options = {"tags": tags} if tags else {}
+        try:
+            tree.insert("", "end", iid=candidate, values=safe, **options)
+            return candidate
+        except tk.TclError:
+            fallback = f"row-{number}-{len(existing)}"
+            while fallback in existing:
+                number += 1
+                fallback = f"row-{number}-{len(existing)}"
+            tree.insert("", "end", iid=fallback, values=tuple(str(value) for value in safe), **options)
+            return fallback
 
     def _show_facts(self, facts) -> None:
         vehicle = self._selected()
@@ -1213,7 +1333,8 @@ class App:
         self._set_text(self.vehicle_text, "\n".join(lines))
 
     def _show_codes(self, report) -> None:
-        stored = report["stored"]
+        report = _normalize_report(report)
+        stored = [hit for hit in report["stored"] if hit_code(hit)]
         if stored:
             self.alert.configure(text="Check engine  " + "   ".join(hit_code(hit) for hit in stored), fg=BAD)
         elif report["mil"]["on"]:
@@ -1225,45 +1346,68 @@ class App:
         if mode != "skip":
             try:
                 self._archive_scan(report)
-            except OSError as exc:
+            except Exception as exc:
                 self.status.configure(text=f"Code history was not saved. {exc}")
         self._refresh_history()
         self._refresh_journal()
         self._fill_code_tree(report, preamble="")
 
     def _show_ready(self, rows) -> None:
-        self.ready_rows = list(rows)
-        for item in self.ready_tree.get_children():
-            self.ready_tree.delete(item)
+        rows = list(rows or [])
+        self.ready_rows = rows
+        self._clear_tree(self.ready_tree)
         grouped: dict[str, dict] = {}
         for row in rows:
-            slot = grouped.setdefault(row.name, {})
-            if not row.supported:
-                slot[row.cycle] = "not supported"
-            elif row.complete:
-                slot[row.cycle] = "complete"
+            if isinstance(row, dict):
+                name = row.get("name") or ""
+                cycle_name = row.get("cycle") or ""
+                supported = bool(row.get("supported"))
+                complete = bool(row.get("complete"))
             else:
-                slot[row.cycle] = "not complete"
+                name = getattr(row, "name", "") or ""
+                cycle_name = getattr(row, "cycle", "") or ""
+                supported = bool(getattr(row, "supported", False))
+                complete = bool(getattr(row, "complete", False))
+            if not name:
+                continue
+            slot = grouped.setdefault(str(name), {})
+            if not supported:
+                slot[cycle_name] = "not supported"
+            elif complete:
+                slot[cycle_name] = "complete"
+            else:
+                slot[cycle_name] = "not complete"
         for name, slot in grouped.items():
             since = slot.get("since codes cleared", "")
             cycle = slot.get("this drive cycle", "")
             tag = "bad" if "not complete" in (since, cycle) and since != "not supported" else ""
             if since == "not complete":
                 tag = "bad"
-            self.ready_tree.insert("", "end", values=(name, since, cycle), tags=(tag,))
+            self._insert_row(self.ready_tree, (name, since, cycle), tags=(tag,) if tag else ())
 
     def _show_freeze(self, code, readings) -> None:
-        self.freeze_state = (code, list(readings))
+        readings = list(readings or [])
+        self.freeze_state = (code, readings)
         lines = ["Snapshot saved when the fault was stored.", ""]
         if code:
-            lines.append(f"Code    {code}")
-            lines.append(explain(code))
+            code_text = str(code)
+            lines.append(f"Code    {code_text}")
+            try:
+                lines.append(explain(code_text))
+            except Exception:
+                lines.append(code_text)
             lines.append("")
         else:
             lines.append("No freeze frame is stored.")
             lines.append("")
         for reading in readings:
-            lines.append(f"{reading.label:<24} {reading.text}")
+            if isinstance(reading, dict):
+                label = reading.get("label") or reading.get("pid") or "Reading"
+                text = reading.get("text") or ""
+            else:
+                label = getattr(reading, "label", None) or getattr(reading, "pid", None) or "Reading"
+                text = getattr(reading, "text", "") or ""
+            lines.append(f"{str(label):<24} {text}")
         if code and not readings:
             lines.append("The computer did not send the sensor snapshot with this code.")
         self._set_text(self.freeze_text, "\n".join(lines))
@@ -1289,12 +1433,22 @@ class App:
         return PIDS.get(pid) or DERIVED.get(pid) or ACTIVE.get(pid) or {"label": pid, "low": 0, "high": 1}
 
     def _rebuild_gauges(self) -> None:
-        for child in self.gauge_host.winfo_children():
-            child.destroy()
+        try:
+            children = list(self.gauge_host.winfo_children())
+        except tk.TclError:
+            return
+        for child in children:
+            try:
+                child.destroy()
+            except tk.TclError:
+                pass
         self.gauges.clear()
         self._gauge_cols = 0
-        supported = self.link.facts.supported
-        visible = self._channel_list() if self.connected else []
+        supported = self.link.facts.supported or set()
+        try:
+            visible = self._channel_list() if self.connected else []
+        except (TypeError, AttributeError):
+            visible = []
         self._gauge_order = visible
         if not visible:
             if self.connected and not supported:
@@ -1318,7 +1472,13 @@ class App:
                 gauge.show(reading, alert_level(pid, reading.number, self.unit_name))
             else:
                 spec = self._spec_for(pid)
-                gauge.show(Reading(pid, spec["label"], "--", None, spec.get("low") or 0, spec.get("high") or 1))
+                low = spec.get("low")
+                high = spec.get("high")
+                if not isinstance(low, (int, float)):
+                    low = 0
+                if not isinstance(high, (int, float)):
+                    high = 1
+                gauge.show(Reading(pid, spec.get("label") or pid, "--", None, low, high))
 
     def _dash_resized(self, event) -> None:
         self.dash_canvas.itemconfigure(self.dash_window, width=event.width)
@@ -1623,7 +1783,12 @@ class App:
         ))
 
     def _remember_freeze(self, code, readings) -> None:
-        if attach_freeze(self._selected().get("id") or "", code or "", list(readings or [])):
+        try:
+            saved = attach_freeze(self._selected().get("id") or "", code or "", list(readings or []))
+        except (OSError, ValueError, TypeError) as exc:
+            self.status.configure(text=f"Freeze frame was not saved. {exc}")
+            return
+        if saved:
             self._refresh_history()
 
     def _history_query(self) -> tuple[str, str]:
@@ -1650,17 +1815,25 @@ class App:
         if not hasattr(self, "history_tree"):
             return
         vehicle_id, vehicle_name = self._history_query()
-        entries = filter_entries(load_history()["entries"], vehicle_id, vehicle_name)
-        counts = code_counts(entries)
+        try:
+            entries = filter_entries(load_history()["entries"], vehicle_id, vehicle_name)
+            counts = code_counts(entries)
+        except (OSError, ValueError, TypeError) as exc:
+            self.status.configure(text=f"Code history could not be read. {exc}")
+            return
         self._history_rows = {}
-        for child in self.history_tree.get_children():
-            self.history_tree.delete(child)
+        self._clear_tree(self.history_tree)
         for entry in reversed(entries):
+            if not isinstance(entry, dict):
+                continue
             coded = []
             repeat = False
             seen = set()
             for key in ("stored", "pending", "permanent"):
-                for hit in entry.get(key) or []:
+                hits = entry.get(key) or []
+                if isinstance(hits, (str, bytes)) or not isinstance(hits, (list, tuple)):
+                    continue
+                for hit in hits:
                     code = hit_code(hit)
                     if not code or code in seen:
                         continue
@@ -1671,48 +1844,60 @@ class App:
                         coded.append(f"{code} {label}")
                     else:
                         coded.append(code)
-            iid = entry.get("id") or f"h{id(entry)}"
-            self._history_rows[iid] = entry
-            self.history_tree.insert(
-                "", "end", iid=iid,
-                values=(
-                    (entry.get("timestamp") or "").replace("T", " "),
-                    entry.get("event") or "",
-                    entry.get("vehicle_name") or "",
+            iid = self._insert_row(
+                self.history_tree,
+                (
+                    str(entry.get("timestamp") or "").replace("T", " "),
+                    str(entry.get("event") or ""),
+                    str(entry.get("vehicle_name") or ""),
                     ", ".join(coded) or "(none)",
                 ),
                 tags=("repeat",) if repeat else (),
+                iid=str(entry.get("id") or f"h{id(entry)}"),
             )
+            self._history_rows[iid] = entry
 
     def _fill_code_tree(self, report, preamble: str = "", vehicle_id: str = "", vehicle_name: str = "") -> None:
-        self._detail_preamble = preamble
+        report = _normalize_report(report)
+        self._detail_preamble = preamble or ""
         if not vehicle_id and not vehicle_name:
             vehicle = self._selected()
             vehicle_id = vehicle.get("id") or ""
             vehicle_name = vehicle.get("name") or ""
-        counts = code_counts(load_history()["entries"], vehicle_id, vehicle_name)
+        try:
+            counts = code_counts(load_history()["entries"], vehicle_id, vehicle_name)
+        except (OSError, ValueError, TypeError):
+            counts = {}
         self._filling_codes = True
-        for child in self.code_tree.get_children():
-            self.code_tree.delete(child)
-        first = ""
-        index = 0
-        for where, key in (("Stored", "stored"), ("Pending", "pending"), ("Permanent", "permanent")):
-            for hit in report.get(key) or []:
-                code = hit_code(hit)
-                if not code:
-                    continue
-                label = seen_label(counts.get(code, 0))
-                iid = f"code-{index}"
-                index += 1
-                self.code_tree.insert("", "end", iid=iid, values=(code, where, label), tags=("repeat",) if label else ())
-                if not first:
-                    first = iid
-        self._filling_codes = False
-        if first:
-            self.code_tree.selection_set(first)
-            self._show_code_detail(self.code_tree.set(first, "code"))
-        else:
-            self._set_text(self.detail_text, preamble or "No codes in this snapshot.")
+        try:
+            self._clear_tree(self.code_tree)
+            first = ""
+            index = 0
+            for where, key in (("Stored", "stored"), ("Pending", "pending"), ("Permanent", "permanent")):
+                for hit in report.get(key) or []:
+                    code = hit_code(hit)
+                    if not code:
+                        continue
+                    label = seen_label(counts.get(code, 0))
+                    iid = self._insert_row(
+                        self.code_tree,
+                        (code, where, label),
+                        tags=("repeat",) if label else (),
+                        iid=f"code-{index}",
+                    )
+                    index += 1
+                    if not first:
+                        first = iid
+            if first:
+                try:
+                    self.code_tree.selection_set(first)
+                    self._show_code_detail(self.code_tree.set(first, "code"))
+                except tk.TclError:
+                    self._set_text(self.detail_text, preamble or "No codes in this snapshot.")
+            else:
+                self._set_text(self.detail_text, preamble or "No codes in this snapshot.")
+        finally:
+            self._filling_codes = False
 
     def _code_selected(self, _event=None) -> None:
         if self._filling_codes:
@@ -1836,23 +2021,34 @@ class App:
         if not hasattr(self, "timeline"):
             return
         vehicle = self._selected()
-        items = build_timeline(
-            load_history()["entries"],
-            load_journal()["entries"],
-            vehicle.get("id") or "",
-            vehicle.get("name") or "",
-        )
-        self._timeline_rows = {}
-        for child in self.timeline.get_children():
-            self.timeline.delete(child)
-        for item in reversed(items):
-            iid = item.get("id") or f"t{id(item)}"
-            self._timeline_rows[iid] = item
-            kind = {"scan": "Scan", "pre-clear": "Pre-clear", "cleared": "Cleared", "repair": "Repair"}.get(item["kind"], item["kind"])
-            self.timeline.insert(
-                "", "end", iid=iid,
-                values=((item.get("timestamp") or "").replace("T", " "), kind, item.get("title") or "", item.get("change") or ""),
+        try:
+            items = build_timeline(
+                load_history()["entries"],
+                load_journal()["entries"],
+                vehicle.get("id") or "",
+                vehicle.get("name") or "",
             )
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            self.status.configure(text=f"Repair journal could not be read. {exc}")
+            return
+        self._timeline_rows = {}
+        self._clear_tree(self.timeline)
+        labels = {"scan": "Scan", "pre-clear": "Pre-clear", "cleared": "Cleared", "repair": "Repair"}
+        for item in reversed(items):
+            if not isinstance(item, dict):
+                continue
+            kind_key = item.get("kind") or ""
+            iid = self._insert_row(
+                self.timeline,
+                (
+                    str(item.get("timestamp") or "").replace("T", " "),
+                    labels.get(kind_key, kind_key or "Item"),
+                    str(item.get("title") or ""),
+                    str(item.get("change") or ""),
+                ),
+                iid=str(item.get("id") or f"t{id(item)}"),
+            )
+            self._timeline_rows[iid] = item
 
     def _timeline_selected(self, _event=None) -> None:
         selected = self.timeline.selection()

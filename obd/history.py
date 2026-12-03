@@ -214,6 +214,8 @@ def attach_freeze(
     with _LOCK:
         data = load(path)
         for entry in reversed(data["entries"]):
+            if not isinstance(entry, dict):
+                continue
             if vehicle_id and entry.get("vehicle_id") != vehicle_id:
                 continue
             if entry.get("event") != "scan":
@@ -231,10 +233,11 @@ def attach_freeze(
 
 
 def filter_entries(entries: list[dict], vehicle_id: str = "", vehicle_name: str = "") -> list[dict]:
+    rows = [entry for entry in (entries or []) if isinstance(entry, dict)]
     if not vehicle_id and not vehicle_name:
-        return list(entries)
+        return rows
     found = []
-    for entry in entries:
+    for entry in rows:
         if vehicle_id and entry.get("vehicle_id") == vehicle_id:
             found.append(entry)
         elif vehicle_name and entry.get("vehicle_name") == vehicle_name:
@@ -260,7 +263,10 @@ def code_counts(entries: list[dict], vehicle_id: str = "", vehicle_name: str = "
             continue
         seen = set()
         for key in ("stored", "pending", "permanent"):
-            for hit in entry.get(key) or []:
+            hits = entry.get(key) or []
+            if isinstance(hits, (str, bytes)) or not isinstance(hits, (list, tuple)):
+                continue
+            for hit in hits:
                 code = hit_code(hit)
                 if code and code not in seen:
                     seen.add(code)
