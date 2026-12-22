@@ -981,6 +981,8 @@ def _bus_groups(buses: list[str], batch: bool) -> list[list[str]]:
 
 
 def convert(value: float, unit: str, system: str) -> tuple[float, str]:
+    if unit == "F" and system != "us":
+        return (value - 32.0) * 5.0 / 9.0, "C"
     if system == "us":
         if unit == "C":
             return value * 9.0 / 5.0 + 32.0, "F"
@@ -1050,9 +1052,10 @@ def _clock(seconds: float) -> str:
 # --- framing ----------------------------------------------------------------
 
 # Positive responses plus the negative-response service (0x7F).
-# 0x62 is a positive Mode 22 reply. It is accepted so a custom pack can be
-# read, and it does not change how Mode 01 / 03 / 09 frames are parsed.
-_SERVICE_BYTES = {0x41, 0x42, 0x43, 0x44, 0x46, 0x47, 0x49, 0x4A, 0x62, 0x7F}
+# 0x61 is a positive Mode 21 reply and 0x62 is a positive Mode 22 reply.
+# They are accepted so a manufacturer PID can be read, and they do not
+# change how Mode 01 / 03 / 09 frames are parsed.
+_SERVICE_BYTES = {0x41, 0x42, 0x43, 0x44, 0x46, 0x47, 0x49, 0x4A, 0x61, 0x62, 0x7F}
 _SERVICE_TOKENS = {f"{byte:02X}" for byte in _SERVICE_BYTES}
 
 # Whole status lines from the adapter. A line that also contains an OBD
@@ -1483,6 +1486,8 @@ class Link:
         self.protocol_id = ""
         self.port_name = ""
         self.custom_specs: list = []
+        self.tft_candidate = None
+        self.tft_note = ""
         self._last_voltage = 0.0
         self._voltage_at = 0.0
         self.batch_ok = True
@@ -1969,6 +1974,8 @@ class Link:
             items = [(pid, "RV" if pid == "RV" else bus_of(pid)) for pid in current_pids if pid == "RV" or pid in PIDS]
             due, slow_pids, include_slow = scheduler.due(items, time.monotonic())
             custom_keys = [spec.key for spec in self.custom_specs]
+            if self.tft_candidate is not None:
+                custom_keys.append("TFT")
             try:
                 # Stream chunks to the gauges when a separate sample callback
                 # will record the finished sweep. One callback still receives
@@ -1985,6 +1992,10 @@ class Link:
                     batch = []
                 if include_slow and self.custom_specs:
                     batch = list(batch) + self.poll_custom(self.custom_specs, current_system)
+                if self.tft_candidate is not None:
+                    tft = self.poll_tft(current_system)
+                    if tft is not None:
+                        batch = list(batch) + [tft]
             except ScanError:
                 misses += 1
                 self._after_miss(misses)
@@ -2076,6 +2087,88 @@ class Link:
         """Return the pack PIDs that answered with a positive response."""
         found = self.poll_custom(specs, system)
         return [reading.pid for reading in found]
+
+    def probe_tft(self, protocol_id: str = "", vin: str = "") -> Optional[object]:
+        """Find a manufacturer TFT request this vehicle answers.
+
+        Mode 01 has no transmission-fluid PID, so this walks a short list and
+        keeps the first reply that scales between -40 F and 300 F. The default
+        header is restored after every request so Mode 01 polling still works.
+        """
+        from obd.tft import candidates_for, decode_reply
+
+        self.tft_candidate = None
+        self.tft_note = ""
+        wanted = candidates_for(protocol_id or self.protocol_id, vin or self.facts.vin)
+        if not wanted:
+            return None
+        tried: list[str] = []
+        with self.lock:
+            if self.is_can:
+                # Tester-present. Some Chrysler PCMs leave TFT at zero until this.
+                self._optional("3E00", 1.2)
+            for candidate in wanted:
+                if self.stop.is_set():
+                    break
+                label = f"{candidate.mode}{candidate.pid}"
+                if candidate.header:
+                    label = f"{label}@{candidate.header}"
+                tried.append(label)
+                changed = False
+                try:
+                    if candidate.header and self.is_can:
+                        self._ok(f"ATSH{candidate.header}")
+                        changed = True
+                    lines = self._optional(
+                        f"{candidate.mode}{candidate.pid}",
+                        1.5 if self.is_can else 3.0,
+                    )
+                    temp_f = decode_reply(lines, self.is_can, candidate)
+                    if temp_f is None:
+                        continue
+                    self.tft_candidate = candidate
+                    self.tft_note = f"Transmission fluid temp from {label}."
+                    return candidate
+                except (ScanError, serial.SerialException, OSError, ValueError):
+                    continue
+                finally:
+                    if changed:
+                        self._restore_header()
+            if self.is_can:
+                self._restore_header()
+        tried_text = ", ".join(tried) if tried else "none"
+        self.tft_note = (
+            "Transmission fluid temperature did not answer. "
+            f"Tried {tried_text}. Mode 01 has no TFT PID."
+        )
+        return None
+
+    def poll_tft(self, system: str):
+        """Read the TFT request found by ``probe_tft``. Header is restored afterward."""
+        from obd.tft import decode_reply, reading_from_tft
+
+        candidate = self.tft_candidate
+        if candidate is None:
+            return None
+        with self.lock:
+            changed = False
+            try:
+                if candidate.header and self.is_can:
+                    self._ok(f"ATSH{candidate.header}")
+                    changed = True
+                lines = self._optional(
+                    f"{candidate.mode}{candidate.pid}",
+                    1.5 if self.is_can else 3.0,
+                )
+                temp_f = decode_reply(lines, self.is_can, candidate)
+                if temp_f is None:
+                    return None
+                return reading_from_tft(temp_f, system)
+            except (ScanError, serial.SerialException, OSError, ValueError):
+                return None
+            finally:
+                if changed:
+                    self._restore_header()
 
     def measure_speed(self, pids: list[str], system: str = "metric", dwell: float = 3.0) -> dict:
         """Time single requests for about ``dwell`` seconds, then one fast-tier sweep.

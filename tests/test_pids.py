@@ -231,6 +231,9 @@ class CatalogTests(unittest.TestCase):
     def test_convert_covers_the_sensor_units(self) -> None:
         self.assertEqual(convert(0, "C", "us"), (32.0, "F"))
         self.assertEqual(convert(100, "C", "metric"), (100, "C"))
+        self.assertEqual(convert(180, "F", "us"), (180, "F"))
+        self.assertAlmostEqual(convert(32, "F", "metric")[0], 0.0)
+        self.assertEqual(convert(32, "F", "metric")[1], "C")
         self.assertEqual(convert(100, "km/h", "us")[1], "mph")
         self.assertAlmostEqual(convert(100, "km/h", "us")[0], 62.1371, places=3)
         self.assertAlmostEqual(convert(100, "km", "us")[0], 62.1371, places=3)

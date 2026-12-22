@@ -1,0 +1,33 @@
+{
+  "id": "chrysler",
+  "name": "Chrysler / Jeep Mode 22",
+  "notes": "Transmission fluid temperature for Jeep and Chrysler CAN controllers. The 2012 Liberty 42RLE usually answers Mode 22 B010 on header 7E0. Connecting already probes that request, so this pack is only needed to inspect the same PIDs by hand. A PID stays off until the module returns a positive reply.",
+  "pids": [
+    {
+      "id": "B010",
+      "mode": "22",
+      "pid": "B010",
+      "header": "7E0",
+      "label": "Transmission fluid temp",
+      "bytes": 2,
+      "formula": "AB/64",
+      "unit": "F",
+      "low": -40,
+      "high": 300,
+      "places": 0
+    },
+    {
+      "id": "08DF",
+      "mode": "22",
+      "pid": "08DF",
+      "header": "7E1",
+      "label": "Transmission fluid temp, TCM",
+      "bytes": 1,
+      "formula": "A-40",
+      "unit": "C",
+      "low": -40,
+      "high": 150,
+      "places": 0
+    }
+  ]
+}
