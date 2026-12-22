@@ -73,6 +73,14 @@ def alert_level(pid: str, number: Optional[float], system: str, rpm: Optional[fl
         if number >= warn:
             return "warn"
         return ""
+    if pid == "TFT":
+        alert = 250.0 if system == "us" else 121.0
+        warn = 230.0 if system == "us" else 110.0
+        if number >= alert:
+            return "alert"
+        if number >= warn:
+            return "warn"
+        return ""
     if pid in ("DT1", "DT2"):
         magnitude = abs(number)
         if magnitude >= 20:

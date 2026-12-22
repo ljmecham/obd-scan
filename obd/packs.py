@@ -20,6 +20,8 @@ FORMULAS = {
     "A-40": lambda a, b: a - 40.0,
     "AB": lambda a, b: a * 256.0 + b,
     "AB/10-40": lambda a, b: (a * 256.0 + b) / 10.0 - 40.0,
+    "AB/64": lambda a, b: (a * 256.0 + b) / 64.0,
+    "AB/64-40": lambda a, b: (a * 256.0 + b) / 64.0 - 40.0,
     "A*100/255": lambda a, b: a * 100.0 / 255.0,
 }
 

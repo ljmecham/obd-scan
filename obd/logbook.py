@@ -11,11 +11,14 @@ from obd.derived import DERIVED
 from obd.link import PIDS, Reading, convert
 from obd.packs import ACTIVE
 from obd.paths import logs_dir
+from obd.tft import TFT_PID, catalog_entry as tft_catalog
 
 SKIP = {"time_s", "iso", "Event"}
 
 
 def _spec(pid: str) -> Optional[dict]:
+    if pid == TFT_PID:
+        return tft_catalog()
     if pid in DERIVED:
         return DERIVED[pid]
     if pid in ACTIVE:
@@ -40,7 +43,7 @@ def column_name(pid: str, system: str) -> str:
 
 
 def _loggable(pid: str) -> bool:
-    if pid == "RV" or pid in DERIVED or pid in ACTIVE:
+    if pid == "RV" or pid == TFT_PID or pid in DERIVED or pid in ACTIVE:
         return True
     spec = PIDS.get(pid)
     return bool(spec and spec.get("decode") is not None)

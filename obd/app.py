@@ -50,6 +50,7 @@ from obd.ports import AUTO_PORT, list_serial_ports, probe_port, scan_adapters
 from obd.report import drive_summary, load_log, report_stem, write_report
 from obd.summary import format_summary
 from obd.speed import RATE_CHOICES, rate_code, rate_label
+from obd.tft import TFT_PID, catalog_entry as tft_catalog
 from obd.theme import ACCENT, ACCENT_DIM, BAD, BG, CARD, FONT, MONO, MUTED, OK, PANEL, RAISED, TEXT, TRACK, WARN
 
 
@@ -792,6 +793,8 @@ class App:
                 garage.assign_dashboard(self._selected(), facts.supported)
             self.link.custom_specs = enabled_specs(self._selected(), self.packs)
             activate(self.link.custom_specs)
+            self.events.put(("status", "Looking for transmission fluid temperature..."))
+            self.link.probe_tft(facts.protocol_id, facts.vin)
             garage.save(self.data)
             if note == "switched":
                 self.events.put(("garage-switch", self._selected().get("name", "")))
@@ -1053,6 +1056,11 @@ class App:
         for spec in enabled_specs(self._selected(), self.packs):
             if spec.key not in visible:
                 visible.append(spec.key)
+        if self.link.tft_candidate is not None:
+            if TFT_PID in visible:
+                visible.remove(TFT_PID)
+            # Keep the fluid temperature on the first row for a dipstick check.
+            visible.insert(0, TFT_PID)
         return visible
 
     def _visible_pids(self) -> list[str]:
@@ -1170,6 +1178,14 @@ class App:
             text = f"Connected on {payload}. Live data is running."
             if extra:
                 text = f"{text} {extra}"
+            tft_note = getattr(self.link, "tft_note", "") or ""
+            if tft_note:
+                text = f"{text} {tft_note}"
+            if self.link.tft_candidate is not None:
+                text = (
+                    f"{text} For a 42RLE fluid check, idle in Reverse or Drive "
+                    "and match the dipstick to this temperature."
+                )
             self.status.configure(text=text)
             self._rebuild_gauges()
             self.refresh_vehicles()
@@ -1430,6 +1446,8 @@ class App:
         widget.insert("1.0", content)
 
     def _spec_for(self, pid: str) -> dict:
+        if pid == TFT_PID:
+            return tft_catalog()
         return PIDS.get(pid) or DERIVED.get(pid) or ACTIVE.get(pid) or {"label": pid, "low": 0, "high": 1}
 
     def _rebuild_gauges(self) -> None:
