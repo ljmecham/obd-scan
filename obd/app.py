@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -13,10 +15,21 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from obd import garage, link
 from obd.alerts import AlertChime, live_alert_keys, play_tone
+from obd.catalog import catalog_pids, label_for
 from obd.chart import ChartPage
+from obd.console import ConsolePage
 from obd.derived import DERIVED, alert_level, available_derived, derive
+from obd.dipstick import format_target, temp_f_from_reading
 from obd.dtcs import detail, explain, format_detail
 from obd.health import analyze
+from obd.gitlogs import GitLogError, push_logs
+from obd.layout import ScrollRegion, gauge_columns
+from obd.library import format_duration, format_stat, list_logs
+from obd.livechart import LiveChart, LiveHistory
+from obd.picker import GaugePicker
+from obd.vin import decode_vin, offline_decode
+from obd.presets import apply_preset, looks_like_liberty, preset_choices, starter_vehicle
+from obd.session import SessionStats
 from obd.link import (
     PIDS,
     PROTOCOL_OPTIONS,
@@ -76,6 +89,8 @@ class Gauge(tk.Frame):
         self.spark.pack(fill="x", pady=(4, 2))
         self.range = tk.Canvas(self, height=6, bg=CARD, highlightthickness=0)
         self.range.pack(fill="x")
+        self.stats = tk.Label(self, text="", bg=CARD, fg=MUTED, font=(FONT, 8), anchor="w")
+        self.stats.pack(fill="x", pady=(4, 0))
         self._level = ""
 
     def show(self, reading: Reading, level: str = "") -> None:
@@ -96,6 +111,9 @@ class Gauge(tk.Frame):
             dot = MUTED
         self.dot.delete("all")
         self.dot.create_oval(1, 1, 9, 9, fill=dot, outline="")
+
+    def show_stats(self, text: str) -> None:
+        self.stats.configure(text=text or "")
 
     def _draw_spark(self, now: float) -> None:
         canvas = self.spark
@@ -224,6 +242,8 @@ class App:
         self.monitor_rows: list = []
         self.speed_result: dict = {}
         self._gauge_cols = 0
+        self.session = SessionStats()
+        self.live_history = LiveHistory()
         self._hz_times: deque[float] = deque(maxlen=8)
         self._mark_tag = "Mark"
         self.packs = load_packs()
@@ -236,8 +256,8 @@ class App:
         self.root = tk.Tk()
         self.chime = AlertChime(player=lambda: play_tone(self.root))
         self.root.title("OBD Scan")
-        self.root.geometry("1240x720")
-        self.root.minsize(1020, 620)
+        self.root.geometry("1280x720")
+        self.root.minsize(960, 600)
         self.root.configure(bg=BG)
         self._style_tree()
         self._build()
@@ -298,7 +318,7 @@ class App:
         side.pack_propagate(False)
         tk.Label(side, text="GARAGE", bg=PANEL, fg=MUTED, font=(FONT, 9, "bold")).pack(anchor="w", padx=14, pady=(16, 6))
         self.vehicle_list = tk.Listbox(
-            side, bg=CARD, fg=TEXT, selectbackground=ACCENT_DIM, selectforeground=TEXT,
+            side, height=4, bg=CARD, fg=TEXT, selectbackground=ACCENT_DIM, selectforeground=TEXT,
             highlightthickness=1, highlightbackground=TRACK, activestyle="none", font=(FONT, 11), bd=0,
         )
         self.vehicle_list.pack(fill="x", padx=12, pady=4)
@@ -308,8 +328,17 @@ class App:
         self._button(row, "Add", self.add_vehicle).pack(side="left")
         self._button(row, "Rename", self.rename_vehicle).pack(side="left", padx=6)
         self._button(row, "Remove", self.remove_vehicle).pack(side="left")
+        preset_row = tk.Frame(side, bg=PANEL)
+        preset_row.pack(fill="x", padx=12, pady=(0, 6))
+        self.preset_var = tk.StringVar(value="Add a starter profile")
+        preset_box = ttk.Combobox(
+            preset_row, textvariable=self.preset_var, width=22, state="readonly",
+            values=["Add a starter profile", *[name for _key, name in preset_choices()]],
+        )
+        preset_box.pack(side="left", fill="x", expand=True)
+        preset_box.bind("<<ComboboxSelected>>", self._apply_preset_choice)
 
-        tk.Label(side, text="UNITS", bg=PANEL, fg=MUTED, font=(FONT, 9, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
+        tk.Label(side, text="UNITS", bg=PANEL, fg=MUTED, font=(FONT, 9, "bold")).pack(anchor="w", padx=14, pady=(10, 4))
         self.units = tk.StringVar(value=self.data.get("units", "us"))
         unit_row = tk.Frame(side, bg=PANEL)
         unit_row.pack(anchor="w", padx=14)
@@ -329,15 +358,17 @@ class App:
         displacement.pack(fill="x", padx=14)
         displacement.bind("<FocusOut>", lambda _event: self._save_displacement())
 
-        tk.Label(side, text="NOTES", bg=PANEL, fg=MUTED, font=(FONT, 9, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
+        bottom = tk.Frame(side, bg=PANEL)
+        bottom.pack(side="bottom", fill="x", padx=12, pady=(0, 10))
+        self._button(bottom, "Save notes", self._save_notes).pack(anchor="w", pady=(0, 6))
+        self._button(bottom, "Custom PIDs", self.choose_packs).pack(anchor="w")
+        tk.Label(side, text="NOTES", bg=PANEL, fg=MUTED, font=(FONT, 9, "bold")).pack(anchor="w", padx=14, pady=(10, 4))
         self.notes = tk.Text(
-            side, height=6, bg=CARD, fg=TEXT, insertbackground=TEXT, bd=0, font=(FONT, 10), wrap="word",
+            side, height=4, bg=CARD, fg=TEXT, insertbackground=TEXT, bd=0, font=(FONT, 10), wrap="word",
             highlightthickness=1, highlightbackground=TRACK,
         )
         self.notes.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         self.notes.bind("<FocusOut>", lambda _event: self._save_notes())
-        self._button(side, "Save notes", self._save_notes).pack(anchor="w", padx=12, pady=(0, 8))
-        self._button(side, "Custom PIDs", self.choose_packs).pack(anchor="w", padx=12, pady=(0, 14))
 
         main = tk.Frame(body, bg=BG)
         main.pack(side="left", fill="both", expand=True)
@@ -375,6 +406,7 @@ class App:
         self.connect_button = self._button(bar, "Connect", self.connect, "primary")
         self.connect_button.pack(side="left", padx=(8, 0))
         self._button(bar, "Disconnect", self.disconnect).pack(side="left", padx=8)
+        self._button(bar, "Reconnect", self.reconnect).pack(side="left", padx=(0, 8))
         self.speed_button = self._button(bar, "Speed check", self.speed_check, "primary")
         self.speed_button.pack(side="left")
 
@@ -387,7 +419,7 @@ class App:
         tabs.pack(fill="x", padx=16, pady=(0, 2))
         self.tab_buttons = {}
         self.pages = {}
-        for name in ("Dashboard", "Codes", "Readiness", "Freeze frame", "Monitors", "Vehicle", "Charts", "Journal"):
+        for name in ("Dashboard", "Live", "Codes", "Readiness", "Freeze frame", "Monitors", "Vehicle", "Charts", "Logs", "Journal", "Console"):
             button = tk.Button(
                 tabs, text=name, command=lambda n=name: self.show_tab(n),
                 bg=BG, fg=MUTED, activebackground=ACCENT_DIM, activeforeground=TEXT,
@@ -399,12 +431,16 @@ class App:
             page = tk.Frame(main, bg=BG)
             self.pages[name] = page
         self._build_dashboard(self.pages["Dashboard"])
+        self.live_chart = LiveChart(self.pages["Live"], self.live_history)
+        self.live_chart.pack(fill="both", expand=True)
         self._build_codes(self.pages["Codes"])
         self._build_readiness(self.pages["Readiness"])
         self._build_freeze(self.pages["Freeze frame"])
         self._build_monitors(self.pages["Monitors"])
         self._build_vehicle(self.pages["Vehicle"])
         self._build_journal(self.pages["Journal"])
+        self._build_logs(self.pages["Logs"])
+        self.console = ConsolePage(self.pages["Console"], self._button, self._send_console)
         self.charts = ChartPage(
             self.pages["Charts"], self._button,
             on_analyze=self._analyze_loaded, on_export=self._export_loaded, on_copy=self.copy_summary,
@@ -413,10 +449,11 @@ class App:
         self._show_sound_state()
         self.refresh_ports()
         self.refresh_vehicles()
+        self._load_vehicle_units()
 
     def _build_dashboard(self, page: tk.Frame) -> None:
         tools = tk.Frame(page, bg=BG)
-        tools.pack(fill="x", padx=16, pady=(8, 0))
+        tools.pack(fill="x", padx=16, pady=(4, 0))
         self._button(tools, "Choose gauges", self.choose_gauges).pack(side="left")
         self._button(tools, "Guided tests", self.open_guided, "primary").pack(side="left", padx=(8, 0))
         self._button(tools, "Copy summary", self.copy_summary).pack(side="left", padx=(8, 0))
@@ -430,7 +467,7 @@ class App:
         self.engine_note.pack(side="left", padx=12)
 
         log_bar = tk.Frame(page, bg=BG)
-        log_bar.pack(fill="x", padx=16, pady=(8, 0))
+        log_bar.pack(fill="x", padx=16, pady=(4, 0))
         self.start_button = self._button(log_bar, "Start recording", self._start_record, "success")
         self.start_button.pack(side="left")
         self.stop_button = self._button(log_bar, "Stop recording", self._stop_record, "danger")
@@ -442,7 +479,7 @@ class App:
             self._button(log_bar, tag, lambda t=tag: self._mark_event(t)).pack(side="left", padx=(6, 0))
 
         rate_row = tk.Frame(page, bg=BG)
-        rate_row.pack(fill="x", padx=16, pady=(6, 0))
+        rate_row.pack(fill="x", padx=16, pady=(4, 0))
         tk.Label(rate_row, text="Log every", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left")
         self.rate_var = tk.StringVar(value=rate_label(self._selected().get("sample_hz") or "1"))
         rate_box = ttk.Combobox(
@@ -457,24 +494,29 @@ class App:
         self._button(rate_row, "Chart last", self._chart_last).pack(side="left", padx=(10, 0))
         self._button(rate_row, "Export report", self.export_report).pack(side="left", padx=6)
         self._button(rate_row, "Logs", self._open_logs).pack(side="left")
-        self.speed_label = tk.Label(page, text="Speed check measures this laptop, adapter, and bus.", bg=BG, fg=MUTED, font=(FONT, 10), anchor="w")
-        self.speed_label.pack(fill="x", padx=16, pady=(4, 0))
+        self.speed_label = tk.Label(page, text="", bg=BG, fg=MUTED, font=(FONT, 9), anchor="w")
+        self.speed_label.pack(fill="x", padx=16, pady=(2, 0))
         self.log_label = tk.Label(
-            page, text="Not recording. One sample per second is a good default for a drive. Space marks an event while recording.",
-            bg=BG, fg=MUTED, font=(FONT, 10), justify="left", anchor="w",
+            page, text="Not recording. Space marks an event while recording.",
+            bg=BG, fg=MUTED, font=(FONT, 9), justify="left", anchor="w",
         )
-        self.log_label.pack(fill="x", padx=16, pady=(6, 0))
+        self.log_label.pack(fill="x", padx=16, pady=(2, 0))
 
-        self.dash_canvas = tk.Canvas(page, bg=BG, highlightthickness=0)
-        scroll = ttk.Scrollbar(page, command=self.dash_canvas.yview)
-        self.dash_canvas.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.dash_canvas.pack(side="left", fill="both", expand=True, padx=(16, 0), pady=8)
-        self.gauge_host = tk.Frame(self.dash_canvas, bg=BG)
-        self.dash_window = self.dash_canvas.create_window((0, 0), window=self.gauge_host, anchor="nw")
-        self.gauge_host.bind("<Configure>", lambda _e: self.dash_canvas.configure(scrollregion=self.dash_canvas.bbox("all")))
-        self.dash_canvas.bind("<Configure>", self._dash_resized)
-        self.dash_canvas.bind_all("<MouseWheel>", self._wheel)
+        self.tft_helper = tk.Label(
+            page, text="", bg=BG, fg=ACCENT, font=(FONT, 10), anchor="w", justify="left", wraplength=980,
+        )
+        self.tft_helper.pack(fill="x", padx=16, pady=(4, 0))
+        self.session_label = tk.Label(page, text="", bg=BG, fg=MUTED, font=(FONT, 9), anchor="w")
+        self.session_label.pack(fill="x", padx=16, pady=(0, 0))
+
+        self.dash_region = ScrollRegion(page, bg=BG, stretch=True, on_resize=self._dash_resized)
+        self.dash_region.frame.pack(fill="both", expand=True, padx=(16, 8), pady=8)
+        self.dash_canvas = self.dash_region.canvas
+        self.gauge_host = self.dash_region.inner
+        self.dash_window = self.dash_region.window
+        self.root.bind_all("<MouseWheel>", self._wheel)
+        self.root.bind_all("<Button-4>", self._wheel)
+        self.root.bind_all("<Button-5>", self._wheel)
 
     def _build_codes(self, page: tk.Frame) -> None:
         tools = tk.Frame(page, bg=BG)
@@ -586,6 +628,58 @@ class App:
         self.vehicle_text = self._text(page)
         self.vehicle_text.pack(fill="both", expand=True, padx=16, pady=12)
 
+    def _build_logs(self, page: tk.Frame) -> None:
+        tools = tk.Frame(page, bg=BG)
+        tools.pack(fill="x", padx=16, pady=(8, 4))
+        row = tk.Frame(tools, bg=BG)
+        row.pack(fill="x")
+        self._button(row, "Refresh", self._refresh_logs).pack(side="left")
+        self._button(row, "Open chart", self._chart_selected_log, "primary").pack(side="left", padx=8)
+        self._button(row, "Open file", self._open_selected_log).pack(side="left")
+        self._button(row, "Open folder", self._open_logs).pack(side="left", padx=8)
+        self._button(row, "Push logs to GitHub", self._push_logs, "primary").pack(side="left")
+        filters = tk.Frame(tools, bg=BG)
+        filters.pack(fill="x", pady=(6, 0))
+        tk.Label(filters, text="Vehicle", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left", padx=(0, 4))
+        self.log_filter = ttk.Combobox(filters, width=24, state="readonly")
+        self.log_filter.pack(side="left")
+        self.log_filter.bind("<<ComboboxSelected>>", lambda _e: self._refresh_logs())
+        tk.Label(filters, text="Push note", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left", padx=(12, 4))
+        self.log_note = tk.StringVar()
+        tk.Entry(
+            filters, textvariable=self.log_note, bg=CARD, fg=TEXT, insertbackground=TEXT,
+            bd=0, font=(FONT, 10), highlightthickness=1, highlightbackground=TRACK, width=28,
+        ).pack(side="left", fill="x", expand=True, ipady=3)
+        tk.Label(
+            page,
+            text="Stats are min/avg/max. Logs stay on this laptop. Push copies the selected rows to the drive-logs branch so main stays clean for the updater.",
+            bg=BG, fg=MUTED, font=(FONT, 9), anchor="w",
+        ).pack(fill="x", padx=16, pady=(0, 4))
+        holder = tk.Frame(page, bg=BG)
+        holder.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+        holder.rowconfigure(0, weight=1)
+        holder.columnconfigure(0, weight=1)
+        self.log_tree = self._tree(
+            holder,
+            ("when", "vehicle", "duration", "samples", "coolant", "tft", "rpm", "battery"),
+            ("When", "Vehicle", "Time", "Samples", "Coolant", "TFT", "RPM", "Battery"),
+        )
+        widths = {
+            "when": 138, "vehicle": 210, "duration": 64, "samples": 68,
+            "coolant": 92, "tft": 92, "rpm": 108, "battery": 100,
+        }
+        for column, width in widths.items():
+            self.log_tree.column(column, width=width, minwidth=56, stretch=(column == "vehicle"), anchor="w")
+            self.log_tree.heading(column, anchor="w")
+        scroll_y = ttk.Scrollbar(holder, orient="vertical", command=self.log_tree.yview)
+        scroll_x = ttk.Scrollbar(holder, orient="horizontal", command=self.log_tree.xview)
+        self.log_tree.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        self.log_tree.grid(row=0, column=0, sticky="nsew")
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
+        self.log_tree.bind("<Double-1>", lambda _e: self._chart_selected_log())
+        self._log_rows: dict[str, dict] = {}
+
     def _text(self, page: tk.Frame) -> tk.Text:
         widget = tk.Text(page, bg=CARD, fg=TEXT, insertbackground=TEXT, bd=0, font=("Consolas", 11), wrap="word", padx=12, pady=10)
         return widget
@@ -620,12 +714,26 @@ class App:
             else:
                 page.pack_forget()
                 self.tab_buttons[key].configure(fg=MUTED, bg=BG)
+        if name == "Live":
+            self._refresh_live_chart()
+        if name == "Dashboard":
+            self._refresh_tft_helper()
+        if name == "Logs":
+            self._refresh_logs()
 
     def _wheel(self, event) -> None:
         if self.pages["Charts"].winfo_ismapped():
             return
-        if self.pages["Dashboard"].winfo_ismapped():
-            self.dash_canvas.yview_scroll(int(-event.delta / 120), "units")
+        widget = event.widget
+        try:
+            if str(widget).startswith(str(self.root)) and self.pages["Dashboard"].winfo_ismapped():
+                from obd.layout import wheel_steps
+
+                steps = wheel_steps(event)
+                if steps:
+                    self.dash_canvas.yview_scroll(-steps, "units")
+        except tk.TclError:
+            return
 
     def refresh_ports(self) -> None:
         ports = list_serial_ports()
@@ -693,6 +801,7 @@ class App:
         garage.save(self.data)
         self._load_notes()
         self._load_protocol()
+        self._load_vehicle_units()
         self.displacement.set(str(self._selected().get("displacement_l") or ""))
         if hasattr(self, "rate_var"):
             self.rate_var.set(rate_label(self._selected().get("sample_hz") or "1"))
@@ -700,6 +809,7 @@ class App:
         self._refresh_history()
         self._refresh_journal()
         self._rebuild_gauges()
+        self._refresh_tft_helper()
 
     def _load_notes(self) -> None:
         self.notes.delete("1.0", "end")
@@ -709,9 +819,18 @@ class App:
         self._selected()["notes"] = self.notes.get("1.0", "end").strip()
         garage.save(self.data)
 
+    def _load_vehicle_units(self) -> None:
+        chosen = self._selected().get("units") or self.data.get("units") or "us"
+        if chosen not in ("us", "metric"):
+            chosen = "us"
+        self.unit_name = chosen
+        if hasattr(self, "units"):
+            self.units.set(chosen)
+
     def _save_units(self) -> None:
         self.unit_name = self.units.get()
         self.data["units"] = self.unit_name
+        self._selected()["units"] = self.unit_name
         garage.save(self.data)
         self.latest.clear()
 
@@ -738,6 +857,11 @@ class App:
         garage.remove_vehicle(self.data, item["id"])
         self.data = garage.load()
         self.refresh_vehicles()
+
+    def reconnect(self) -> None:
+        if self.connected or (self.live_thread and self.live_thread.is_alive()):
+            self.disconnect()
+        self.connect()
 
     def connect(self) -> None:
         if self.connected:
@@ -785,8 +909,13 @@ class App:
                 prefer,
                 on_status=lambda message: self.events.put(("status", message)),
             )
-            _vehicle, note = garage.adopt_vehicle(self.data, facts.vin, facts.protocol_id, facts.supported)
+            decoded = offline_decode(facts.vin) if facts.vin else {}
+            _vehicle, note = garage.adopt_or_create(
+                self.data, facts.vin, facts.protocol_id, facts.supported, decoded,
+            )
             self._identity_note = note
+            if facts.vin:
+                threading.Thread(target=self._enrich_vin, args=(facts.vin,), daemon=True).start()
             # A VIN or fingerprint that belongs to another saved car must not
             # rewrite that car's gauge list.
             if note not in ("vin-mismatch", "fingerprint-mismatch"):
@@ -797,6 +926,11 @@ class App:
             self.link.probe_tft(facts.protocol_id, facts.vin)
             garage.save(self.data)
             if note == "switched":
+                self.events.put(("garage-switch", self._selected().get("name", "")))
+            elif note == "created":
+                self.events.put(("garage-switch", self._selected().get("name", "")))
+                self.events.put(("status", f"Saved a new profile for {self._selected().get('name')}."))
+            elif note == "identified":
                 self.events.put(("garage-switch", self._selected().get("name", "")))
             elif note == "vin-mismatch":
                 self.events.put(("status", "This VIN belongs to a different saved vehicle. That profile was left as it is."))
@@ -858,7 +992,11 @@ class App:
         self.link.close()
         self.link = link.Link()
         self.connected = False
+        self.session.clear()
+        self.live_history.clear()
         self._finish_log()
+        if hasattr(self, "tft_helper"):
+            self.tft_helper.configure(text="")
         self.connect_button.configure(state="normal")
         self.status.configure(text="Disconnected.")
         self._set_pill("disconnected")
@@ -960,55 +1098,25 @@ class App:
         threading.Thread(target=run, daemon=True).start()
 
     def choose_gauges(self) -> None:
-        window = tk.Toplevel(self.root)
-        window.title("Dashboard gauges")
-        window.configure(bg=PANEL)
-        window.geometry("480x640")
-        selected = set(self._selected().get("dashboard") or [])
-        variables = {}
-        snap = {"on": False}
-        bar = tk.Frame(window, bg=PANEL)
-        bar.pack(side="bottom", fill="x")
-        holder = tk.Frame(window, bg=PANEL)
-        canvas = tk.Canvas(window, bg=PANEL, highlightthickness=0)
-        scroll = tk.Scrollbar(window, command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-        canvas.create_window((0, 0), window=holder, anchor="nw")
-        holder.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         supported = self.link.facts.supported
-        for pid, spec in PIDS.items():
-            if supported and not is_available(pid, supported):
-                continue
-            var = tk.BooleanVar(value=pid in selected)
-            variables[pid] = var
-            tk.Checkbutton(
-                holder, text=spec["label"], variable=var, bg=PANEL, fg=TEXT, selectcolor=CARD,
-                activebackground=PANEL, activeforeground=TEXT, font=("Segoe UI", 10), anchor="w",
-            ).pack(fill="x", padx=12, pady=1)
+        extra = []
+        if self.link.tft_candidate is not None:
+            extra.append(TFT_PID)
+        pids = catalog_pids(supported or None, extra)
+        selected = list(self._selected().get("dashboard") or [])
+        automatic = garage.layout_is_automatic(self._selected())
 
-        def select_all() -> None:
-            for var in variables.values():
-                var.set(True)
-            snap["on"] = True
-
-        def save() -> None:
-            all_checked = bool(variables) and all(var.get() for var in variables.values())
+        def save(order: list[str], all_checked: bool) -> None:
             # Every box checked means "show whatever this vehicle supports",
-            # which is also what Select all supported does. A partial selection
-            # is a manual layout and stays put on the next connection.
-            if all_checked and (snap["on"] or garage.layout_is_automatic(self._selected())):
+            # which is also what Select all does. A partial selection is a
+            # manual layout and stays put on the next connection.
+            if all_checked:
                 if supported:
-                    order = [pid for pid in channels_for(supported, garage.DEFAULT_DASH) if pid in variables]
-                else:
-                    order = [pid for pid, var in variables.items() if var.get()]
+                    order = [pid for pid in channels_for(supported, garage.DEFAULT_DASH) if pid in set(pids)]
+                    if TFT_PID in pids and TFT_PID not in order:
+                        order.insert(0, TFT_PID)
                 self._selected()["dashboard_custom"] = False
             else:
-                order = [pid for pid in (self._selected().get("dashboard") or []) if variables.get(pid) and variables[pid].get()]
-                for pid, var in variables.items():
-                    if var.get() and pid not in order:
-                        order.append(pid)
                 self._selected()["dashboard_custom"] = True
             self._selected()["dashboard"] = order
             garage.save(self.data)
@@ -1016,16 +1124,8 @@ class App:
             if self.connected:
                 self.disconnect()
                 self.connect()
-            window.destroy()
 
-        tk.Button(
-            bar, text="Select all supported", command=select_all, bg="#243044", fg=TEXT,
-            bd=0, padx=12, pady=6, font=("Segoe UI", 10),
-        ).pack(side="left", padx=12, pady=12)
-        tk.Button(
-            bar, text="Save", command=save, bg="#243044", fg=TEXT,
-            bd=0, padx=12, pady=6, font=("Segoe UI", 10),
-        ).pack(side="left", pady=12)
+        GaugePicker(self.root, pids, selected, save, automatic=automatic)
 
     def _poll_pids(self) -> list[str]:
         """Dashboard channels plus the raw PIDs a derived channel needs."""
@@ -1092,7 +1192,22 @@ class App:
             messagebox.showinfo("Record", "Connect to the car first, then start the recording.")
             return
         self._finish_log()
-        self.drive = DriveLog(self._selected()["name"], self.unit_name, self._visible_pids())
+        vehicle = self._selected()
+        self.drive = DriveLog(
+            vehicle["name"],
+            self.unit_name,
+            self._visible_pids(),
+            meta={
+                "vehicle": vehicle.get("name") or "",
+                "profile": vehicle.get("id") or "",
+                "vin": vehicle.get("vin") or self.link.facts.vin or "",
+                "year": vehicle.get("year") or "",
+                "make": vehicle.get("make") or "",
+                "model": vehicle.get("model") or "",
+                "engine": vehicle.get("engine") or "",
+                "units": self.unit_name,
+            },
+        )
         self.recording = True
         self._set_record_buttons()
         self.log_label.configure(text=f"Recording at {self._sample_rate_text()}\n{self.drive.path}")
@@ -1100,7 +1215,12 @@ class App:
     def _stop_record(self) -> None:
         path = self._finish_log()
         if path:
-            self.log_label.configure(text=f"Saved\n{path}")
+            summary = self.session.summary_lines()
+            extra = f"\n{len(summary)} channels with session min/avg/max." if summary else ""
+            self.log_label.configure(text=f"Saved\n{path}{extra}")
+            if hasattr(self, "session_label"):
+                self.session_label.configure(text="  ·  ".join(summary[:4]))
+            self._refresh_logs()
             self.show_tab("Charts")
             self.charts.load(path)
 
@@ -1128,8 +1248,29 @@ class App:
         self.show_tab("Charts")
         self.charts.load(os.path.join(folder, names[0]))
 
+    def _open_path(self, path: str) -> None:
+        if not path:
+            return
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except OSError as exc:
+            messagebox.showinfo("Logs", f"Could not open {path}. {exc}")
+
     def _open_logs(self) -> None:
-        os.startfile(logs_dir())
+        self._open_path(logs_dir())
+
+    def _open_selected_log(self) -> None:
+        item = self._selected_log()
+        path = item.get("path") or ""
+        if not path:
+            messagebox.showinfo("Logs", "Record a drive first.")
+            return
+        self._open_path(path)
 
     def _drain(self) -> None:
         try:
@@ -1194,6 +1335,12 @@ class App:
         elif kind == "garage-switch":
             self.refresh_vehicles()
             self.status.configure(text=f"Switched to saved vehicle {payload}.")
+        elif kind == "vin-enriched":
+            self.refresh_vehicles()
+            self._refresh_logs()
+            if self.connected:
+                self._show_facts(self.link.facts)
+            self.status.configure(text=f"Vehicle identified as {payload}.")
         elif kind == "speed":
             self._show_speed(payload)
         elif kind == "resume-live":
@@ -1221,12 +1368,16 @@ class App:
                 self.status.configure(text=f"{len(payload)} standard on-board test results.")
             else:
                 self.status.configure(text="No standard on-board tests to judge. Readiness is the list to use.")
+        elif kind == "console":
+            if hasattr(self, "console"):
+                self.console.append(payload)
         elif kind == "status":
             self.status.configure(text=payload)
         elif kind == "link-lost":
-            self.status.configure(text=payload)
+            self.status.configure(text=f"{payload} Press Reconnect if the gauges stay blank.")
             recording = self.drive is not None
             self.connected = False
+            self._set_pill("disconnected")
             if recording and self.sound_var.get():
                 self.chime.notify("dropout")
         elif kind == "connect-error":
@@ -1302,12 +1453,21 @@ class App:
             vin_line = "not reported"
         else:
             vin_line = "not supported by this vehicle"
+        vehicle_line = " ".join(
+            part for part in (
+                vehicle.get("year") or year,
+                vehicle.get("make") or "",
+                vehicle.get("model") or "",
+                vehicle.get("engine") or "",
+            ) if part
+        )
         lines = [
             f"Adapter     {facts.adapter}",
             f"Protocol    {facts.protocol}  ({how})",
             f"Voltage     {facts.voltage:.1f} V" if facts.voltage is not None else "Voltage     not reported",
             f"VIN         {vin_line}",
             f"Model year  {year or 'not in the VIN'}",
+            f"Vehicle     {vehicle_line or vehicle.get('name') or 'not decoded yet'}",
             f"Calibration {facts.calibration or 'not reported'}",
             f"CVN         {facts.cvn or 'not reported'}",
             f"Module      {facts.module or 'not reported'}",
@@ -1482,12 +1642,14 @@ class App:
                 wraplength=640, justify="left",
             ).pack(anchor="w", pady=24, padx=8)
             return
-        width = max(self.dash_canvas.winfo_width(), 720)
+        width = max(self.dash_canvas.winfo_width(), 480)
         self._place_gauges(width)
+        self.dash_region.refresh_wheel()
         for pid, gauge in self.gauges.items():
             if pid in self.latest:
                 reading = self.latest[pid]
                 gauge.show(reading, alert_level(pid, reading.number, self.unit_name))
+                gauge.show_stats(self.session.card_text(pid))
             else:
                 spec = self._spec_for(pid)
                 low = spec.get("low")
@@ -1498,13 +1660,16 @@ class App:
                     high = 1
                 gauge.show(Reading(pid, spec.get("label") or pid, "--", None, low, high))
 
-    def _dash_resized(self, event) -> None:
-        self.dash_canvas.itemconfigure(self.dash_window, width=event.width)
+    def _dash_resized(self, width) -> None:
+        if hasattr(width, "width"):
+            width = width.width
+        if hasattr(self, "tft_helper"):
+            self.tft_helper.configure(wraplength=max(int(width), 320))
         if self.gauges:
-            self._place_gauges(event.width)
+            self._place_gauges(int(width))
 
     def _place_gauges(self, width: int) -> None:
-        cols = max(2, min(5, max(int(width), 1) // 250))
+        cols = gauge_columns(width)
         order = getattr(self, "_gauge_order", [])
         if cols == self._gauge_cols and all(pid in self.gauges for pid in order):
             return
@@ -1534,6 +1699,15 @@ class App:
             gauge = self.gauges.get(reading.pid)
             if gauge is not None:
                 gauge.show(reading, alert_level(reading.pid, reading.number, self.unit_name, rpm))
+            if reading.number is not None and reading.text not in ("--", "no data"):
+                _number, unit = _split_value(reading.text)
+                self.session.note(reading.pid, reading.number, reading.label, unit)
+                self.live_history.note(reading.pid, reading.number, reading.label)
+                if gauge is not None:
+                    gauge.show_stats(self.session.card_text(reading.pid))
+        self._refresh_tft_helper()
+        if self.pages["Live"].winfo_ismapped():
+            self._refresh_live_chart()
         has_engine_data = any(reading.pid != "RV" and reading.pid in PIDS for reading in batch)
         if not has_engine_data and not any(reading.pid != "RV" for reading in batch):
             self._mark_stale()
@@ -2132,6 +2306,186 @@ class App:
         )
         self._copy_text(text)
         self.status.configure(text="Copied!")
+
+    def _enrich_vin(self, vin: str) -> None:
+        try:
+            info = decode_vin(vin, online=True)
+        except Exception:
+            return
+        if info.get("source") == "offline":
+            return
+        vehicle = None
+        cleaned = info.get("vin") or ""
+        for item in self.data.get("vehicles") or []:
+            if (item.get("vin") or "").replace(" ", "").upper() == cleaned:
+                vehicle = item
+                break
+        if vehicle is None:
+            return
+        garage.apply_decode(vehicle, info)
+        garage.save(self.data)
+        self.events.put(("vin-enriched", info.get("name") or cleaned))
+
+    def _refresh_logs(self) -> None:
+        if not hasattr(self, "log_tree"):
+            return
+        try:
+            entries = list_logs()
+        except OSError as exc:
+            self.status.configure(text=f"Drive logs could not be read. {exc}")
+            return
+        vehicles = sorted({item.get("vehicle") or "Unknown" for item in entries})
+        values = ["All vehicles", *vehicles]
+        current = self.log_filter.get() if hasattr(self, "log_filter") else ""
+        self.log_filter["values"] = values
+        if current not in values:
+            self.log_filter.set("All vehicles")
+            current = "All vehicles"
+        self._log_rows = {}
+        self._clear_tree(self.log_tree)
+        for item in entries:
+            if current not in ("", "All vehicles") and item.get("vehicle") != current:
+                continue
+            iid = self._insert_row(
+                self.log_tree,
+                (
+                    item.get("started") or item.get("name"),
+                    item.get("vehicle") or "",
+                    format_duration(item.get("duration_s") or 0),
+                    item.get("samples") or 0,
+                    format_stat(item.get("stats") or {}, "coolant"),
+                    format_stat(item.get("stats") or {}, "tft"),
+                    format_stat(item.get("stats") or {}, "rpm"),
+                    format_stat(item.get("stats") or {}, "battery"),
+                ),
+                iid=item.get("name") or "",
+            )
+            self._log_rows[iid] = item
+        self._restore_vehicle_selection()
+
+    def _restore_vehicle_selection(self) -> None:
+        if not hasattr(self, "vehicle_list"):
+            return
+        active_index = 0
+        for index, item in enumerate(self.data.get("vehicles") or []):
+            if item.get("id") == self.data.get("active"):
+                active_index = index
+                break
+        try:
+            self.vehicle_list.selection_clear(0, "end")
+            self.vehicle_list.selection_set(active_index)
+            self.vehicle_list.activate(active_index)
+        except tk.TclError:
+            return
+
+    def _selected_log(self) -> dict:
+        if not hasattr(self, "log_tree"):
+            return {}
+        selected = self.log_tree.selection()
+        if selected:
+            return self._log_rows.get(selected[0]) or {}
+        children = self.log_tree.get_children("")
+        if children:
+            return self._log_rows.get(children[0]) or {}
+        return {}
+
+    def _chart_selected_log(self) -> None:
+        item = self._selected_log()
+        path = item.get("path") or ""
+        if not path:
+            messagebox.showinfo("Logs", "Record a drive first.")
+            return
+        self.show_tab("Charts")
+        self.charts.load(path)
+
+    def _push_logs(self) -> None:
+        selected = self.log_tree.selection() if hasattr(self, "log_tree") else ()
+        paths = []
+        if selected:
+            paths = [self._log_rows[iid]["path"] for iid in selected if iid in self._log_rows]
+        else:
+            paths = [item["path"] for item in self._log_rows.values()]
+        if not paths:
+            messagebox.showinfo("Push logs", "Record a drive first.")
+            return
+        note = self.log_note.get().strip() if hasattr(self, "log_note") else ""
+        self.status.configure(text="Pushing drive logs to the drive-logs branch...")
+
+        def run() -> None:
+            try:
+                result = push_logs(paths, note=note)
+                self.events.put(("status", f"{result['message']} {result['url']}  {result['commit'][:8]}"))
+            except GitLogError as exc:
+                self.events.put(("status", str(exc)))
+            except Exception as exc:
+                self.events.put(("status", f"Drive logs were not pushed. {exc}"))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _apply_preset_choice(self, _event=None) -> None:
+        label = self.preset_var.get()
+        key = next((item for item, name in preset_choices() if name == label), "")
+        self.preset_var.set("Add a starter profile")
+        if not key:
+            return
+        spec = starter_vehicle(key)
+        existing = next((item for item in self.data["vehicles"] if item.get("id") == spec["id"] or item.get("preset") == key), None)
+        if existing is None:
+            spec["dashboard"] = list(garage.DEFAULT_DASH)
+            spec["dashboard_custom"] = False
+            self.data["vehicles"].append(spec)
+            self.data["active"] = spec["id"]
+        else:
+            apply_preset(existing, key)
+            self.data["active"] = existing["id"]
+        garage.save(self.data)
+        self.refresh_vehicles()
+        self._load_vehicle_units()
+        self._rebuild_gauges()
+        self.status.configure(text=f"Garage profile set to {spec['name']}.")
+
+    def _refresh_tft_helper(self) -> None:
+        if not hasattr(self, "tft_helper"):
+            return
+        vehicle = self._selected()
+        reading = self.latest.get(TFT_PID)
+        show = looks_like_liberty(vehicle) or (reading is not None and reading.number is not None)
+        if not show:
+            self.tft_helper.configure(text="")
+            return
+        temp_f = None
+        if reading is not None:
+            temp_f = temp_f_from_reading(reading.number, self.unit_name)
+        self.tft_helper.configure(text=format_target(temp_f))
+
+    def _refresh_live_chart(self) -> None:
+        if not hasattr(self, "live_chart"):
+            return
+        labels = {pid: (self.latest[pid].label if pid in self.latest else label_for(pid)) for pid in self._channel_list()}
+        pids = list(dict.fromkeys([*self.live_history.pids(), *self._channel_list()]))
+        self.live_chart.set_channels(pids, labels)
+        self.live_chart.draw()
+
+    def _send_console(self, text: str) -> None:
+        if not self.connected:
+            self.console.append("Connect to the vehicle first.")
+            return
+
+        def run() -> None:
+            self.link.stop.set()
+            if self.live_thread and self.live_thread.is_alive():
+                self.live_thread.join(timeout=8)
+            self.live_thread = None
+            self.link.stop.clear()
+            try:
+                lines = self.link.raw_command(text)
+                reply = "\n".join(lines) if lines else "(no data)"
+                self.events.put(("console", reply))
+            except ScanError as exc:
+                self.events.put(("console", str(exc)))
+            self.events.put(("resume-live", None))
+
+        threading.Thread(target=run, daemon=True).start()
 
     def close(self) -> None:
         try:

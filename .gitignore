@@ -47,6 +47,7 @@ exports/
 garage.json
 history.json
 journal.json
+vin-cache.json
 settings.json
 config.local.json
 *.log

@@ -1,6 +1,6 @@
 # OBD Scan
 
-A Windows app that reads check-engine codes and live data from a car, and can record a drive to a CSV file.
+A Windows app that reads check-engine codes and live data from a car, records a drive to a CSV file, and keeps a garage of vehicle profiles. Connecting reads the VIN when the car reports one, names the profile, and can push saved drive logs to a separate GitHub branch without disturbing the laptop updater.
 
 ## First time on a computer
 

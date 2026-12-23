@@ -1537,6 +1537,17 @@ class Link:
             lines.append(cleaned)
         return lines
 
+    def raw_command(self, text: str, timeout: float = 3.0) -> list[str]:
+        """Send one console command. Mode 04 stays on the Codes tab."""
+        from obd.console import blocked_reason, normalize_command
+
+        reason = blocked_reason(text)
+        if reason:
+            raise ScanError(reason)
+        command = normalize_command(text)
+        with self.lock:
+            return self.command(command, timeout=timeout)
+
     def initialize(self, prefer: str = "", on_status: Optional[Callable[[str], None]] = None) -> VehicleFacts:
         """Find the bus, then the PIDs this vehicle actually implements.
 
@@ -1755,7 +1766,12 @@ class Link:
         if not lines or _failed(lines) or _no_data(lines):
             return ""
         messages = _prefer(payloads(lines, self.is_can), 0x49)
-        return join_info(messages, pid)
+        text = join_info(messages, pid)
+        if pid == 0x02:
+            from obd.vin import clean_vin
+
+            return clean_vin(text) or text
+        return text
 
     def read_codes(self) -> dict:
         with self.lock:
