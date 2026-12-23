@@ -130,6 +130,7 @@ def self_test() -> None:
     assert recommend(0.2).code == "2"
     assert recommend(3.0).label == "Every sweep"
     _diagnostics_test()
+    _overhaul_test()
     print("parser checks passed")
 
 
@@ -162,6 +163,33 @@ def _diagnostics_test() -> None:
         codes={"mil": {"on": True, "count": 1}, "stored": [{"code": "P0456", "description": "very small leak"}], "pending": [], "permanent": []},
     )
     assert "Jeep Liberty" in text and "P0456" in text
+
+
+def _overhaul_test() -> None:
+    from obd.catalog import category_for, preset_pids
+    from obd.dipstick import target_mm
+    from obd.layout import gauge_columns, picker_columns
+    from obd.presets import starter_vehicle
+    from obd.session import SessionStats
+
+    assert abs(target_mm(70) - 23.0) < 1e-6
+    assert abs(target_mm(200) - 76.0) < 1e-6
+    assert target_mm(40) is None
+    assert starter_vehicle("liberty-2012")["tft_helper"] == "42rle"
+    assert starter_vehicle("sonoma-2001")["protocol"] == "2"
+    assert category_for("TFT") == "Transmission"
+    assert preset_pids("warmup", ["05", "TFT"]) == ["TFT", "05"]
+    assert gauge_columns(1280) >= 4
+    assert picker_columns(980) >= 3
+    from obd.vin import clean_vin, offline_decode
+    from obd.library import log_filename
+    assert clean_vin("1C4PJMAK0CW123456") == "1C4PJMAK0CW123456"
+    assert offline_decode("1C4PJMAK0CW123456")["model"] == "Liberty"
+    assert log_filename("2012 Jeep Liberty", "2026-12-22_14-30-00").startswith("2012-jeep-liberty_")
+    stats = SessionStats()
+    stats.note("0C", 800)
+    stats.note("0C", 1200)
+    assert stats.get("0C")["max"] == 1200
 
 
 def _log_test() -> None:

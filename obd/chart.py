@@ -140,16 +140,14 @@ class ChartPage:
 
         body = tk.Frame(page, bg=BG)
         body.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        from obd.layout import ScrollRegion
+
         self.side = tk.Frame(body, bg=PANEL, width=280, highlightbackground=TRACK, highlightthickness=1)
         self.side.pack_propagate(False)
-        self.checks = tk.Frame(self.side, bg=PANEL)
-        canvas = tk.Canvas(self.side, bg=PANEL, highlightthickness=0)
-        scroll = tk.Scrollbar(self.side, command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-        canvas.create_window((0, 0), window=self.checks, anchor="nw")
-        self.checks.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        region = ScrollRegion(self.side, bg=PANEL, stretch=True)
+        region.frame.pack(fill="both", expand=True)
+        self.checks = region.inner
+        self._overlay_scroll = region
 
         self.plot_wrap = tk.Frame(body, bg=BG)
         self.plot_wrap.pack(side="left", fill="both", expand=True)
@@ -214,6 +212,8 @@ class ChartPage:
             except ValueError:
                 minutes = 0.0
         self.file_label.configure(text=f"{os.path.basename(path)}   {len(rows)} samples   {minutes:.1f} min")
+        if getattr(self, "_overlay_scroll", None) is not None:
+            self._overlay_scroll.refresh_wheel()
         self._apply_view()
 
     def reset_zoom(self) -> None:

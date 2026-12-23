@@ -9,6 +9,7 @@ from typing import Optional
 
 from obd.link import channels_for
 from obd.paths import data_dir
+from obd.presets import starter_vehicle
 
 def garage_path() -> str:
     return os.path.join(data_dir(), "garage.json")
@@ -36,29 +37,16 @@ def model_year(vin: str) -> str:
 
 
 def _empty() -> dict:
+    liberty = starter_vehicle("liberty-2012")
+    liberty["dashboard"] = list(DEFAULT_DASH)
+    sonoma = starter_vehicle("sonoma-2001")
+    sonoma["dashboard"] = list(DEFAULT_DASH)
     return {
         "units": "us",
         "port": "COM3",
         "sound_alerts": False,
         "active": "liberty",
-        "vehicles": [
-            {
-                "id": "liberty",
-                "name": "Jeep Liberty",
-                "vin": "",
-                "notes": "Gas cap o-ring has cracked before. Check it when an EVAP leak code is stored.",
-                "dashboard": list(DEFAULT_DASH),
-                "dashboard_custom": False,
-                "protocol": "",
-                "detected_protocol": "",
-                "fingerprint": "",
-                "sample_hz": "1",
-                "displacement_l": "",
-                "packs": [],
-                "custom_pids": [],
-                "speed": {},
-            }
-        ],
+        "vehicles": [liberty, sonoma],
     }
 
 
@@ -90,6 +78,13 @@ def load() -> dict:
         item.setdefault("packs", [])
         item.setdefault("custom_pids", [])
         item.setdefault("speed", {})
+        item.setdefault("preset", "")
+        item.setdefault("units", "")
+        item.setdefault("tft_helper", "")
+        item.setdefault("year", "")
+        item.setdefault("make", "")
+        item.setdefault("model", "")
+        item.setdefault("engine", "")
     return data
 
 
@@ -144,6 +139,13 @@ def add_vehicle(data: dict, name: str) -> dict:
         "packs": [],
         "custom_pids": [],
         "speed": {},
+        "preset": "",
+        "units": "",
+        "tft_helper": "",
+        "year": "",
+        "make": "",
+        "model": "",
+        "engine": "",
     }
     data["vehicles"].append(item)
     data["active"] = item["id"]
@@ -217,6 +219,45 @@ def apply_identity(vehicle: dict, vin: str, protocol_id: str, supported: set) ->
     return ""
 
 
+def apply_decode(vehicle: dict, info: dict) -> None:
+    """Copy decoded year/make/model onto a profile without wiping a custom name."""
+    if not info:
+        return
+    for key in ("year", "make", "model", "engine"):
+        if info.get(key):
+            vehicle[key] = info[key]
+    if info.get("displacement_l") and not (vehicle.get("displacement_l") or "").strip():
+        vehicle["displacement_l"] = str(info["displacement_l"])
+    vin = info.get("vin") or ""
+    if vin.startswith(("1C4", "1J4", "1J8")) and "liberty" in (info.get("model") or vehicle.get("name") or "").lower():
+        vehicle["tft_helper"] = vehicle.get("tft_helper") or "42rle"
+        if not vehicle.get("protocol"):
+            vehicle["protocol"] = "6"
+    decoded_name = (info.get("name") or "").strip()
+    current = (vehicle.get("name") or "").strip()
+    generic = current.lower() in ("", "vehicle", "generic obd-ii", "jeep liberty", "gmc sonoma")
+    offline_name = ""
+    vin = info.get("vin") or vehicle.get("vin") or ""
+    if vin:
+        from obd.vin import offline_decode, profile_name
+
+        offline_name = profile_name(offline_decode(vin))
+    auto_named = current in (decoded_name, offline_name)
+    if decoded_name and (generic or auto_named):
+        vehicle["name"] = decoded_name
+
+
+def create_from_decode(data: dict, info: dict) -> dict:
+    from obd.vin import profile_name
+
+    item = add_vehicle(data, profile_name(info) if info else "Vehicle")
+    if info.get("vin"):
+        item["vin"] = info["vin"]
+    apply_decode(item, info or {})
+    save(data)
+    return item
+
+
 def adopt_vehicle(data: dict, vin: str, protocol_id: str, supported: set) -> tuple[dict, str]:
     """Switch the active profile when VIN or fingerprint matches, then remember identity."""
     target = match_vehicle(data, vin, protocol_id, supported)
@@ -227,6 +268,46 @@ def adopt_vehicle(data: dict, vin: str, protocol_id: str, supported: set) -> tup
     vehicle = active(data)
     conflict = apply_identity(vehicle, vin, protocol_id, supported)
     return vehicle, conflict or note
+
+
+def adopt_or_create(data: dict, vin: str, protocol_id: str, supported: set, info: Optional[dict] = None) -> tuple[dict, str]:
+    """Match a VIN, attach it to a compatible empty profile, or create a new one.
+
+    Vehicles that do not report a VIN still use the fingerprint matcher, and
+    manual garage selection stays available.
+    """
+    from obd.vin import clean_vin, looks_like_profile, offline_decode
+
+    info = dict(info or {})
+    cleaned = clean_vin(vin) or clean_vin(info.get("vin") or "")
+    if cleaned:
+        info["vin"] = cleaned
+        if not info.get("year"):
+            info.update({key: value for key, value in offline_decode(cleaned).items() if value and not info.get(key)})
+        hits = [item for item in data["vehicles"] if _norm_vin(item.get("vin", "")) == cleaned]
+        if len(hits) == 1:
+            note = ""
+            if hits[0]["id"] != data.get("active"):
+                data["active"] = hits[0]["id"]
+                note = "switched"
+            apply_identity(hits[0], cleaned, protocol_id, supported)
+            apply_decode(hits[0], info)
+            return hits[0], note
+        current = active(data)
+        ordered = [current] + [item for item in data["vehicles"] if item is not current]
+        for item in ordered:
+            if looks_like_profile(item, info):
+                note = "identified"
+                if item["id"] != data.get("active"):
+                    data["active"] = item["id"]
+                    note = "switched"
+                apply_identity(item, cleaned, protocol_id, supported)
+                apply_decode(item, info)
+                return item, note
+        created = create_from_decode(data, info)
+        data["active"] = created["id"]
+        return created, "created"
+    return adopt_vehicle(data, vin, protocol_id, supported)
 
 
 def remove_vehicle(data: dict, vehicle_id: str) -> None:

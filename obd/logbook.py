@@ -50,21 +50,37 @@ def _loggable(pid: str) -> bool:
 
 
 class DriveLog:
-    def __init__(self, vehicle: str, units: str, pids: Iterable[str], directory: Optional[str] = None):
+    def __init__(
+        self,
+        vehicle: str,
+        units: str,
+        pids: Iterable[str],
+        directory: Optional[str] = None,
+        meta: Optional[dict] = None,
+    ):
+        from obd.library import log_filename, write_sidecar
+
         folder = directory or logs_dir()
         os.makedirs(folder, exist_ok=True)
-        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in vehicle).strip("_") or "vehicle"
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.path = os.path.join(folder, f"{safe}-{stamp}.csv")
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        self.path = os.path.join(folder, log_filename(vehicle, stamp))
         self.pids = [pid for pid in pids if _loggable(pid)]
         self.names = {pid: column_name(pid, units) for pid in self.pids}
         self.started = time.time()
         self.count = 0
         self._pending: list[str] = []
+        self.meta = dict(meta or {})
+        self.meta.setdefault("vehicle", vehicle)
+        self.meta.setdefault("units", units)
+        self.meta.setdefault("started", time.strftime("%Y-%m-%d %H:%M:%S"))
         self._handle = open(self.path, "w", newline="", encoding="utf-8")
         self._writer = csv.DictWriter(self._handle, fieldnames=["time_s", "iso", *self.names.values(), "Event"])
         self._writer.writeheader()
         self._handle.flush()
+        try:
+            write_sidecar(self.path, self.meta)
+        except OSError:
+            pass
 
     def mark(self, text: str) -> None:
         """Attach a note to the next sample row so it lines up with that timestamp."""
@@ -95,6 +111,14 @@ class DriveLog:
     def close(self) -> str:
         try:
             self._handle.close()
+        except OSError:
+            pass
+        try:
+            from obd.library import write_sidecar
+
+            self.meta["samples"] = self.count
+            self.meta["duration_s"] = round(time.time() - self.started, 2)
+            write_sidecar(self.path, self.meta)
         except OSError:
             pass
         return self.path
